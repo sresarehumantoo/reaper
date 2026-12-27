@@ -126,7 +126,7 @@ const COMMAND_SIGNATURES = [
 // is a direct interpreter/LOLBin invocation or an encoded command line, which
 // does not occur incidentally in benign documentation.
 const STRONG_COMMAND_SIGNATURE =
-  /\b(?:powershell(?:\.exe)?|pwsh|cmd\.exe|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|schtasks)\b|-enc(?:odedcommand)?\b|FromBase64String/i;
+  /\b(?:powershell(?:\.exe)?|pwsh|cmd\.exe|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|schtasks|iex)\b|-enc(?:odedcommand)?\b|FromBase64String/i;
 
 function isExecContext(context: string | undefined): boolean {
   if (!context) return false;
