@@ -55,3 +55,12 @@ updates:
       day: monday
       time: "06:00"
     open-pull-requests-limit: 5
+
+  # Dockerfile base image (node:24-alpine), otherwise bumped only by hand
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+    open-pull-requests-limit: 5
