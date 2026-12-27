@@ -85,7 +85,9 @@ function runPass(ast: t.File): number {
           return;
         }
         if (operator === '!') {
-          // Fold !<literal> and !![]/![] style truthiness.
+          // Fold !<literal> and !![]/![] style truthiness, but never when the
+          // operand hides a side effect: `![f()]` must keep the call to `f`.
+          if (!isSideEffectFree(argument)) return;
           const v = truthinessOf(argument);
           if (v !== undefined) { path.replaceWith(t.booleanLiteral(!v)); changes++; }
           return;
@@ -105,7 +107,7 @@ function runPass(ast: t.File): number {
     // ── Calls: atob, fromCharCode, parseInt, join, decode/unescape ─────────
     CallExpression: {
       exit(path) {
-        const folded = foldCall(path.node);
+        const folded = foldCall(path.node, path.scope);
         if (folded !== undefined) {
           const node = toNode(folded);
           if (node) { path.replaceWith(node); changes++; }
@@ -131,13 +133,19 @@ function runPass(ast: t.File): number {
 
 // ── Call folding ────────────────────────────────────────────────────────────
 
-function foldCall(node: t.CallExpression): string | number | undefined {
+function foldCall(node: t.CallExpression, scope: any): string | number | undefined {
   const callee = node.callee;
 
-  // String.fromCharCode(...nums)
+  // Arguments are always evaluated at runtime, so folding a call away must not
+  // discard a side effect hiding in one of them (e.g. `atob("x", f())`).
+  if (!node.arguments.every(isSideEffectFree)) return undefined;
+
+  // String.fromCharCode(...nums). Bail if `String` is locally shadowed — the
+  // real global's semantics would no longer apply.
   if (t.isMemberExpression(callee) && !callee.computed &&
       t.isIdentifier(callee.object, { name: 'String' }) &&
       t.isIdentifier(callee.property, { name: 'fromCharCode' })) {
+    if (scope.getBinding('String')) return undefined;
     const codes = node.arguments.map(numericArg);
     if (codes.every(c => c !== undefined) && codes.length > 0) {
       return String.fromCharCode(...(codes as number[]));
@@ -162,9 +170,17 @@ function foldCall(node: t.CallExpression): string | number | undefined {
   const fn = callee.name;
   const a0 = node.arguments[0];
 
-  // atob("base64") → decoded (latin1, matching browser atob semantics)
+  // Every builtin below is folded with the real global's semantics, so a
+  // locally bound `atob`/`parseInt`/… means the global is shadowed: bail.
+  // getBinding (not hasBinding) returns a binding only for a real declaration;
+  // hasBinding also reports names merely used as globals, which is every call.
+  if (scope.getBinding(fn)) return undefined;
+
+  // atob("base64") → decoded (latin1, matching browser atob semantics).
+  // Only fold genuinely valid base64; browser atob throws otherwise, so a
+  // bogus Buffer decode would invent a constant that never existed.
   if (fn === 'atob' && t.isStringLiteral(a0)) {
-    try { return Buffer.from(a0.value, 'base64').toString('latin1'); } catch { return undefined; }
+    return decodeAtob(a0.value);
   }
   // btoa("text") → base64
   if (fn === 'btoa' && t.isStringLiteral(a0)) {
@@ -182,9 +198,18 @@ function foldCall(node: t.CallExpression): string | number | undefined {
       return impl(a0.value);
     } catch { return undefined; }
   }
-  // parseInt("ff", 16) / parseInt("0x1f")
+  // parseInt("ff", 16) / parseInt("0x1f"). Only fold when the radix is absent
+  // or a literal number in [2,36] (0 means "use default"); a variable radix or
+  // a string-literal radix like "16" cannot be evaluated statically.
   if (fn === 'parseInt' && t.isStringLiteral(a0)) {
-    const radix = numericArg(node.arguments[1]);
+    const radixArg = node.arguments[1];
+    let radix: number | undefined;
+    if (radixArg !== undefined) {
+      const rv = numericArg(radixArg);
+      if (rv === undefined) return undefined;
+      if (rv !== 0 && (!Number.isInteger(rv) || rv < 2 || rv > 36)) return undefined;
+      radix = rv;
+    }
     const v = parseInt(a0.value, radix);
     return Number.isNaN(v) ? undefined : v;
   }
@@ -194,6 +219,18 @@ function foldCall(node: t.CallExpression): string | number | undefined {
     return Number.isNaN(v) ? undefined : v;
   }
   return undefined;
+}
+
+// Forgiving-base64 decode, matching what the browser's atob accepts. Returns
+// undefined for input atob would reject, so invalid base64 is left unfolded.
+function decodeAtob(input: string): string | undefined {
+  const data = input.replace(/[\t\n\f\r ]/g, '');
+  const pad = /=*$/.exec(data)![0].length;
+  if (pad > 2) return undefined;
+  const body = data.slice(0, data.length - pad);
+  if (body.length % 4 === 1) return undefined;
+  if (!/^[A-Za-z0-9+/]*$/.test(body)) return undefined;
+  try { return Buffer.from(body, 'base64').toString('latin1'); } catch { return undefined; }
 }
 
 // ── Literal helpers ───────────────────────────────────────────────────────
@@ -212,6 +249,25 @@ function literalValue(n: t.Node): string | number | boolean {
   if (t.isStringLiteral(n) || t.isNumericLiteral(n) || t.isBooleanLiteral(n)) return n.value;
   if (isNegatedNumber(n)) return -n.argument.value;
   return undefined as never;
+}
+
+// Conservative purity check: true only for expressions that provably evaluate
+// without observable side effects (no calls, assignments, or member reads that
+// could trigger a getter). Used to guard folds that would drop operands.
+function isSideEffectFree(n: t.Node | null | undefined): boolean {
+  if (!n) return true; // array hole or missing argument
+  if (t.isStringLiteral(n) || t.isNumericLiteral(n) || t.isBooleanLiteral(n) ||
+      t.isNullLiteral(n) || t.isBigIntLiteral(n) || t.isRegExpLiteral(n) ||
+      t.isIdentifier(n)) return true;
+  if (t.isUnaryExpression(n)) return n.operator !== 'delete' && isSideEffectFree(n.argument);
+  if (t.isBinaryExpression(n)) return isSideEffectFree(n.left) && isSideEffectFree(n.right);
+  if (t.isArrayExpression(n)) return n.elements.every(el => isSideEffectFree(el));
+  if (t.isObjectExpression(n)) {
+    return n.properties.every(p =>
+      t.isObjectProperty(p) && !p.computed && isSideEffectFree(p.value as t.Node));
+  }
+  if (t.isTemplateLiteral(n)) return n.expressions.every(e => isSideEffectFree(e as t.Node));
+  return false;
 }
 
 function numericArg(n: t.Node | undefined | null): number | undefined {
