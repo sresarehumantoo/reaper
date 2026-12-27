@@ -1,7 +1,7 @@
 import chalk from 'chalk';
 import path from 'path';
 import type { Finding, ReaperResult } from '../types';
-import { locLabel } from '../util';
+import { locLabel, sanitizeTerminal } from '../util';
 
 const TYPE_LABEL: Record<Finding['type'], string> = {
   'unreachable':         'UNREACHABLE    ',
@@ -58,7 +58,7 @@ export function printFindings(result: ReaperResult, cwd: string): void {
       const label  = color(`[${TYPE_LABEL[f.type]}]`);
       const loc    = formatLocation(f);
       const badge  = CONFIDENCE_BADGE[f.confidence];
-      console.log(`  ${badge} ${label} ${loc}  ${f.message}`);
+      console.log(`  ${badge} ${label} ${loc}  ${sanitizeTerminal(f.message)}`);
     }
     console.log();
   }

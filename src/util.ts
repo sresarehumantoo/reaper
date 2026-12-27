@@ -35,6 +35,25 @@ export function truncate(s: string, n: number): string {
   return s.length <= n ? s : s.slice(0, n - 1) + '…';
 }
 
+// C0 controls (incl. ESC 0x1b, BEL 0x07), DEL, and C1 controls (incl. the
+// 8-bit CSI 0x9b). Escaping these to a visible form also neutralises ANSI
+// CSI/OSC sequences, since every such sequence needs one of these bytes as its
+// introducer.
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/**
+ * Make sample-derived text safe to print to a terminal. A hostile sample can
+ * embed raw ANSI escape and BEL sequences in IOC values, finding messages, or
+ * reconstructed strings; printed verbatim they can rewrite the analyst's screen
+ * or ring the bell. Each control byte becomes a visible `\xHH` so the analyst
+ * still sees that it was there. Apply only to sample-derived text, never to
+ * reaper's own static labels.
+ */
+export function sanitizeTerminal(s: string): string {
+  return s.replace(CONTROL_CHARS, c =>
+    '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0'));
+}
+
 /** `line:column`, or `line:column-endLine` when an end line is given. */
 export function locLabel(line: number, column: number, endLine?: number): string {
   return endLine && endLine !== line ? `${line}:${column}-${endLine}` : `${line}:${column}`;
@@ -45,9 +64,22 @@ export const DEFANGABLE_IOC_TYPES = new Set<string>([
   'url', 'domain', 'ipv4', 'ipv6', 'email', 'discord-webhook',
 ]);
 
+/**
+ * Free-text IOC types whose value is not itself a single indicator but can
+ * embed a live URL or IP (a command line, a path, a registry value). The whole
+ * value must not be blanket-defanged or the non-network parts get corrupted, so
+ * only the network substrings inside it are rewritten.
+ */
+export const FREETEXT_DEFANG_IOC_TYPES = new Set<string>([
+  'suspicious-command', 'windows-path', 'registry-key',
+]);
+
 /** Render an indicator value, defanging it when enabled and the type warrants. */
 export function renderIocValue(type: string, value: string, enable: boolean): string {
-  return enable && DEFANGABLE_IOC_TYPES.has(type) ? defang(value) : value;
+  if (!enable) return value;
+  if (DEFANGABLE_IOC_TYPES.has(type)) return defang(value);
+  if (FREETEXT_DEFANG_IOC_TYPES.has(type)) return defangText(value);
+  return value;
 }
 
 /**
@@ -118,7 +150,7 @@ export function forEachNamedFunction(ast: File, cb: (fn: NamedFn) => void): void
 
 /**
  * Defang a network indicator for safe inclusion in reports/tickets:
- * `http://evil.com/x` → `hxxp://evil[.]com/x`, `1.2.3.4` → `1[.]2[.]3[.]4`,
+ * `http://evil.com/x` → `hxxp[://]evil[.]com/x`, `1.2.3.4` → `1[.]2[.]3[.]4`,
  * `a@b.com` → `a[@]b[.]com`. Idempotent-ish for already-defanged input.
  */
 export function defang(s: string): string {
@@ -126,4 +158,19 @@ export function defang(s: string): string {
     .replace(/\bhttps?:\/\//gi, m => m.replace(/^http/i, 'hxxp').replace('://', '[://]'))
     .replace(/@/g, '[@]')
     .replace(/\./g, '[.]');
+}
+
+const URL_SUBSTR_RE  = /\bhttps?:\/\/[^\s"'<>`)]+/gi;
+const IPV4_SUBSTR_RE = /\b(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)){3}\b/g;
+
+/**
+ * Defang only the network substrings (http(s) URLs and IPv4 addresses) embedded
+ * in a free-text indicator, leaving the rest intact:
+ * `curl http://evil.com/p` → `curl hxxp[://]evil[.]com/p`. URLs are rewritten
+ * first so an address inside a URL isn't defanged twice.
+ */
+export function defangText(s: string): string {
+  return s
+    .replace(URL_SUBSTR_RE, defang)
+    .replace(IPV4_SUBSTR_RE, m => m.replace(/\./g, '[.]'));
 }
