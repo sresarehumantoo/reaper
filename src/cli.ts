@@ -225,6 +225,9 @@ program
         printTriage(reports, cwd, triageOpts);
         if (opts.output) fs.writeFileSync(opts.output, formatTriageJson(reports, triageOpts), 'utf-8');
       }
+      // Exit codes: 0 clean, 2 malicious, 1 otherwise — suspicious, unknown
+      // (analysis degraded, not safe), or a unit that failed to read. Only
+      // clean+no-failures exits 0, so `unknown` never reads as a pass.
       const worst = Math.max(0, ...reports.map(r => verdictRank(r.verdict)));
       process.exit(worst === 3 ? 2 : worst > 0 || failed > 0 ? 1 : 0);
     }
