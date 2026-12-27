@@ -35,6 +35,25 @@ export function truncate(s: string, n: number): string {
   return s.length <= n ? s : s.slice(0, n - 1) + '…';
 }
 
+// C0 controls (incl. ESC 0x1b, BEL 0x07), DEL, and C1 controls (incl. the
+// 8-bit CSI 0x9b). Escaping these to a visible form also neutralises ANSI
+// CSI/OSC sequences, since every such sequence needs one of these bytes as its
+// introducer.
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/**
+ * Make sample-derived text safe to print to a terminal. A hostile sample can
+ * embed raw ANSI escape and BEL sequences in IOC values, finding messages, or
+ * reconstructed strings; printed verbatim they can rewrite the analyst's screen
+ * or ring the bell. Each control byte becomes a visible `\xHH` so the analyst
+ * still sees that it was there. Apply only to sample-derived text, never to
+ * reaper's own static labels.
+ */
+export function sanitizeTerminal(s: string): string {
+  return s.replace(CONTROL_CHARS, c =>
+    '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0'));
+}
+
 /** `line:column`, or `line:column-endLine` when an end line is given. */
 export function locLabel(line: number, column: number, endLine?: number): string {
   return endLine && endLine !== line ? `${line}:${column}-${endLine}` : `${line}:${column}`;

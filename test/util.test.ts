@@ -1,7 +1,20 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { renderIocValue, locLabel, forEachNamedFunction } from '../src/util';
+import { renderIocValue, locLabel, forEachNamedFunction, sanitizeTerminal } from '../src/util';
 import { parseCode } from '../src/parser';
+
+test('sanitizeTerminal: escapes ESC, BEL, and other control bytes to visible form', () => {
+  assert.equal(sanitizeTerminal('\x1b[31mred\x1b[0m'), '\\x1b[31mred\\x1b[0m');
+  assert.equal(sanitizeTerminal('ding\x07'), 'ding\\x07');
+  assert.equal(sanitizeTerminal('a\nb\tc'), 'a\\x0ab\\x09c');
+  assert.equal(sanitizeTerminal('del\x7f'), 'del\\x7f');
+  assert.equal(sanitizeTerminal('csi\x9bK'), 'csi\\x9bK');
+});
+
+test('sanitizeTerminal: leaves ordinary and non-ASCII text intact', () => {
+  assert.equal(sanitizeTerminal('http://example.com/p'), 'http://example.com/p');
+  assert.equal(sanitizeTerminal('café — déjà'), 'café — déjà');
+});
 
 test('renderIocValue: defangs only defangable types when enabled', () => {
   assert.equal(renderIocValue('url', 'http://evil.com', true), 'hxxp[://]evil[.]com');
