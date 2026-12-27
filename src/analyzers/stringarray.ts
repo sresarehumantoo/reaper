@@ -16,21 +16,29 @@
  *     var alias = _0xDEC;  alias(0x123);                                // aliases instead of wrapper fns
  *
  * Both shapes can be nested arbitrarily deep inside outer IIFEs — discovery
- * walks the full AST, not just program.body.
+ * walks the full AST, not just program.body. A single file may ship several
+ * array/decoder pairs (e.g. mixed `none`+`base64` encodings emit one array with
+ * two decoders); all pairs are detected and booted together.
+ *
+ * Matching is by Babel BINDING, not by name: a call resolves to a decoder only
+ * when its callee identifier binds to that decoder's declaration, so a same-named
+ * variable in an unrelated scope is never mistaken for scaffolding.
  *
  * Strategy (pure-data: returns rewritten source, never mutates the input):
- *   1. Locate arrayFn, root decoder, the IIFE shuffle (anywhere in the AST).
+ *   1. Locate every arrayFn (self-rewriting shape), root decoder, and IIFE
+ *      shuffle anywhere in the AST.
  *   2. Discover every wrapper fn (any depth, any number of passes) AND every
- *      identifier alias `var X = decoder` (transitively). All pure-AST.
+ *      identifier alias `var X = decoder` (transitively, constant bindings only),
+ *      keyed on binding identity.
  *   3. For each wrapper, inline enclosing-scope const objects/numbers/strings
  *      into a clone of its body so it is self-contained.
- *   4. Collect every wrapper/alias call whose args can be const-evaluated.
+ *   4. Collect every decoder/wrapper/alias call whose args can be const-evaluated.
  *   5. Hand the boot code + wrappers + collected calls to an ISOLATED child
  *      process (see isolate.ts / stringarray-worker.cjs) which boots the vm and
  *      returns the decoded string for each call. Nothing executes in-process.
  *   6. Substitute each resolved call with its literal string.
- *   7. Strip the dead obfuscator scaffolding from the output AST when it's at
- *      program-body level (nested scaffolding is left in place — safer).
+ *   7. Strip dead obfuscator scaffolding, but only a declaration that nothing
+ *      still references (so an unresolved call keeps its decoder alive).
  *
  * Executing sample code in-process (Node's `vm`) is unsafe: `vm` is not a
  * security boundary, its timeout only covers synchronous script, and it shares
@@ -41,7 +49,7 @@
 import path from 'path';
 import fs from 'fs';
 import { parseCode } from '../parser';
-import { traverse, generate } from '../util';
+import { traverse, generate, forEachNamedFunction } from '../util';
 import * as t from '@babel/types';
 import type { File, Node } from '@babel/types';
 import { runIsolated } from './isolate';
@@ -64,6 +72,16 @@ export interface StringArrayInfo {
 
 interface DecodeCall { id: number; target: string; args: (number | string)[] }
 
+type NodePath = any;
+type Binding = any;
+
+interface ArrayFn   { name: string; path: NodePath; node: t.FunctionDeclaration; binding: Binding }
+interface DecoderFn { name: string; path: NodePath; node: t.FunctionDeclaration; binding: Binding; arrayName: string }
+// `call` is what the boot program runs (wrapped in an expression statement);
+// `stmtPath` is the enclosing top-level statement, set only when the rotator is
+// a standalone statement (not buried in a SequenceExpression) so it can be stripped.
+interface Rotator   { call: t.CallExpression; stmtPath: NodePath | null; arrayName: string }
+
 export function detectAndRewriteStringArray(source: string, filePath: string): StringArrayInfo {
   const info: StringArrayInfo = {
     detected:      false,
@@ -85,83 +103,98 @@ export function detectAndRewriteStringArray(source: string, filePath: string): S
     return info;
   }
 
-  // ── 1. Locate arrayFn and root decoder (anywhere in the AST) ──────────────
-  const arrayDecl = findArrayFnDecl(ast);
-  const arrayFn   = arrayDecl?.id?.name ?? null;
-  const decoderDecl = arrayFn ? findRootDecoderDecl(ast, arrayFn) : null;
-  const decoderFn   = decoderDecl?.id?.name ?? null;
-  if (!arrayFn || !decoderFn || !arrayDecl || !decoderDecl) return info;
+  let programPath: NodePath = null;
+  traverse(ast, { Program(p: NodePath) { programPath = p; } });
 
-  info.arrayFn   = arrayFn;
-  info.decoderFn = decoderFn;
+  // ── 1. Locate every arrayFn, root decoder, and IIFE shuffle ───────────────
+  const arrays = findArrayFns(ast);
+  if (arrays.length === 0) return info;
+  const arrayNames = new Set(arrays.map(a => a.name));
 
-  // ── 2. Locate IIFE shuffle (anywhere in the AST) ──────────────────────────
-  const iifeCall = findIifeShuffleCall(ast, arrayFn);
+  const decoders = findDecoderFns(ast, arrayNames);
+  if (decoders.length === 0) return info;
 
-  // ── 3. Build the boot program (arrayFn → decoder → rotator) ───────────────
+  const rotators = findRotators(ast, arrayNames);
+
+  // Only arrays actually paired with a decoder are real scaffolding; booting a
+  // lone self-rewriting array would be harmless but needless.
+  const usedArrayNames = new Set(decoders.map(d => d.arrayName));
+  const usedArrays = arrays.filter(a => usedArrayNames.has(a.name));
+
+  info.arrayFn   = decoders[0].arrayName;
+  info.decoderFn = decoders[0].name;
+
+  const decoderNameByBinding = new Map<Binding, string>();
+  for (const d of decoders) if (d.binding) decoderNameByBinding.set(d.binding, d.name);
+
+  // ── 2. Build the boot program (arrays → decoders → rotators) ──────────────
   // Clone the discovered nodes so we never mutate the source AST.
   const bootBody: t.Statement[] = [
-    t.cloneNode(arrayDecl, true),
-    t.cloneNode(decoderDecl, true),
+    ...usedArrays.map(a => t.cloneNode(a.node, true)),
+    ...decoders.map(d => t.cloneNode(d.node, true)),
+    ...rotators.map(r => t.expressionStatement(t.cloneNode(r.call, true))),
   ];
-  if (iifeCall) bootBody.push(t.expressionStatement(t.cloneNode(iifeCall, true)));
   const bootCode = generate(t.program(bootBody)).code;
 
-  // ── 4a. Discover identifier aliases of the decoder ────────────────────────
-  // Pattern: `var X = decoder` (or `var Y = X` transitively). These are not
-  // wrapper functions — they're aliased references the obfuscator scatters
-  // through every function scope. A call on an alias is equivalent to a call on
-  // the root decoder with the same args.
-  const aliasToRoot = new Map<string, string>();   // alias name → root decoder name
-  aliasToRoot.set(decoderFn, decoderFn);
+  // ── 3a. Discover identifier aliases of a decoder (binding-keyed) ──────────
+  // Pattern: `var X = decoder` (or `var Y = X` transitively). A constant alias
+  // binding is equivalent to the decoder it points at; a reassigned one is not
+  // trustworthy, so it is skipped.
+  const aliasToDecoderName = new Map<Binding, string>();
   for (let pass = 0; pass < 10; pass++) {
     let added = 0;
     traverse(ast, {
-      VariableDeclarator(p) {
+      VariableDeclarator(p: NodePath) {
         const { id, init } = p.node;
         if (!t.isIdentifier(id) || !t.isIdentifier(init)) return;
-        if (aliasToRoot.has(init.name) && !aliasToRoot.has(id.name)) {
-          aliasToRoot.set(id.name, decoderFn);
-          added++;
-        }
-      },
-    });
-    if (added === 0) break;
-  }
-  const aliasesLocal = [...aliasToRoot.keys()].filter(n => n !== decoderFn);
-
-  // ── 4b. Discover wrapper functions at any depth ───────────────────────────
-  // A wrapper is `function w(a,b){ return <decoder-or-alias>(transform(a,b)); }`
-  // — it transforms the args before delegating.
-  const knownWrappers = new Set<string>([decoderFn]);
-  const wrapperNodes  = new Map<string, t.Function>();
-
-  for (let pass = 0; pass < 10; pass++) {
-    let added = 0;
-    traverse(ast, {
-      Function(p) {
-        const node = p.node;
-        const name = getFnName(node, p.parent);
-        if (!name || knownWrappers.has(name) || name === arrayFn) return;
-        if (aliasToRoot.has(name)) return;        // it's an alias, not a wrapper
-        const resolvable = new Set<string>([...knownWrappers, ...aliasToRoot.keys()]);
-        if (!isWrapperShape(node, resolvable)) return;
-        knownWrappers.add(name);
-        wrapperNodes.set(name, node);
+        const aliasBinding = p.scope.getBinding(id.name);
+        if (!aliasBinding || aliasToDecoderName.has(aliasBinding)) return;
+        if (!aliasBinding.constant) return;
+        const initBinding = p.scope.getBinding(init.name);
+        if (!initBinding) return;
+        const decName = decoderNameByBinding.get(initBinding) ?? aliasToDecoderName.get(initBinding);
+        if (!decName) return;
+        aliasToDecoderName.set(aliasBinding, decName);
         added++;
       },
     });
     if (added === 0) break;
   }
-  const wrappersLocal = [...wrapperNodes.keys()];
 
-  // ── 5a. Materialise wrapper declarations (with scope-env inlined) ─────────
-  // One O(n) pass to map every function name → its NodePath, so we don't
-  // re-traverse the whole AST once per wrapper.
-  const fnPathByName = collectFnPaths(ast);
+  // ── 3b. Discover wrapper functions at any depth (binding-keyed) ───────────
+  // A wrapper delegates to a decoder/alias/wrapper after transforming its args:
+  //   function w(a,b){ return <decoder>(transform(a,b)); }
+  // or, with a leading local const (object or alias), two statements before the
+  // single return.
+  const wrapperNameByBinding = new Map<Binding, string>();
+  const wrapperNodes = new Map<string, t.Function>();
+  const wrapperPaths = new Map<string, NodePath>();
+  for (let pass = 0; pass < 10; pass++) {
+    let added = 0;
+    const resolvable = new Set<Binding>([
+      ...decoderNameByBinding.keys(),
+      ...aliasToDecoderName.keys(),
+      ...wrapperNameByBinding.keys(),
+    ]);
+    forEachNamedFunction(ast, ({ name, kind, fnNode, path: fnPath }) => {
+      if (arrayNames.has(name)) return;
+      const binding = fnPath.scope.getBinding(name);
+      if (!binding || decoderNameByBinding.has(binding) ||
+          aliasToDecoderName.has(binding) || wrapperNameByBinding.has(binding)) return;
+      const innerPath = kind === 'declaration' ? fnPath : fnPath.get('init');
+      if (!isWrapperShape(innerPath, resolvable)) return;
+      wrapperNameByBinding.set(binding, name);
+      wrapperNodes.set(name, fnNode);
+      wrapperPaths.set(name, innerPath);
+      added++;
+    });
+    if (added === 0) break;
+  }
+
+  // ── 4a. Materialise wrapper declarations (with scope-env inlined) ─────────
   const wrapperCodes: string[] = [];
   for (const [name, node] of wrapperNodes) {
-    const fnPath = fnPathByName.get(name) ?? null;
+    const fnPath = wrapperPaths.get(name) ?? null;
     const env    = fnPath ? collectConstEnv(fnPath) : {};
     const cloned = t.cloneNode(node, true) as t.Function;
     inlineEnvIntoFn(cloned, env);
@@ -176,40 +209,47 @@ export function detectAndRewriteStringArray(source: string, filePath: string): S
     }
   }
 
-  // ── 5b. Collect every resolvable wrapper/alias call ───────────────────────
-  // The root decoder is skipped at its declared name (direct decoder calls are
-  // vanishingly rare and would be redundant). `attempted` counts every call
-  // site whose callee matched, matching the historical metric.
-  const calls: DecodeCall[]      = [];
+  // ── 4b. Collect every resolvable decoder/wrapper/alias call ───────────────
+  // A direct call to a root decoder is substituted too (e.g. obfuscator.io with
+  // stringArrayWrappersCount:0 emits only direct decoder calls). `attempted`
+  // counts the call sites we actually hand to the worker (callee matched a
+  // binding AND every argument const-evaluated).
+  const calls: DecodeCall[] = [];
   const idByNode = new Map<Node, number>();
   let attempted = 0;
   traverse(ast, {
-    CallExpression(p) {
+    CallExpression(p: NodePath) {
       const callee = p.node.callee;
       if (!t.isIdentifier(callee)) return;
-      const name = callee.name;
+      const binding = p.scope.getBinding(callee.name);
+      if (!binding) return;
 
-      let target: string | null = null;
-      if (aliasToRoot.has(name) && name !== decoderFn) target = decoderFn;
-      else if (knownWrappers.has(name) && name !== decoderFn) target = name;
-      else return;
+      const target =
+        decoderNameByBinding.get(binding) ??
+        aliasToDecoderName.get(binding) ??
+        wrapperNameByBinding.get(binding) ?? null;
+      if (!target) return;
+
+      const env  = collectConstEnv(p);
+      const args: (number | string | undefined)[] =
+        p.node.arguments.map((a: Node) => evalConstNode(a, env));
+      if (args.some(a => a === undefined)) return;
 
       attempted++;
-      const env  = collectConstEnv(p);
-      const args = p.node.arguments.map(a => evalConstNode(a as Node, env));
-      if (args.some(a => a === undefined)) return;
       const id = calls.length;
       idByNode.set(p.node, id);
       calls.push({ id, target, args: args as (number | string)[] });
     },
   });
 
-  // ── 5c. Execute the boot + decode calls in an isolated child process ──────
+  // ── 5. Execute the boot + decode calls in an isolated child process ───────
   if (!fs.existsSync(WORKER_PATH)) {
     info.error = `stringarray worker missing at ${WORKER_PATH} (build did not copy .cjs?)`;
     return info;
   }
-  const workerInput = JSON.stringify({ boot: bootCode, decoder: decoderFn, wrappers: wrapperCodes, calls });
+  const workerInput = JSON.stringify({
+    boot: bootCode, decoders: decoders.map(d => d.name), wrappers: wrapperCodes, calls,
+  });
   const run = runIsolated(WORKER_PATH, { input: workerInput });
   if (run.error || !run.stdout) {
     info.error = run.error ?? 'worker produced no output';
@@ -229,15 +269,15 @@ export function detectAndRewriteStringArray(source: string, filePath: string): S
 
   // Boot + decoder confirmed callable in the child.
   info.detected  = true;
-  info.aliases   = aliasesLocal;
-  info.wrappers  = wrappersLocal;
+  info.aliases   = uniqueNames(aliasToDecoderName);
+  info.wrappers  = [...wrapperNodes.keys()];
   info.attempted = attempted;
 
   // ── 6. Substitute each resolved call with its literal string ──────────────
   const valueById = new Map<number, string | null>();
   for (const r of workerOut.results) valueById.set(r.id, r.value);
   traverse(ast, {
-    CallExpression(p) {
+    CallExpression(p: NodePath) {
       const id = idByNode.get(p.node);
       if (id === undefined) return;
       const v = valueById.get(id);
@@ -248,31 +288,9 @@ export function detectAndRewriteStringArray(source: string, filePath: string): S
     },
   });
 
-  // ── 7. Strip dead obfuscator scaffolding ──────────────────────────────────
-  // Top-level scaffolding only — when the obfuscator wraps everything in an
-  // outer IIFE the scaffold lives inside it; in that case we leave it alone.
-  const iifeStmtAtTop = iifeCall
-    ? ast.program.body.find(n =>
-        t.isExpressionStatement(n) && n.expression === iifeCall
-      ) ?? null
-    : null;
-  ast.program.body = ast.program.body.filter(n => {
-    if (t.isFunctionDeclaration(n) && n.id) {
-      if (n.id.name === arrayFn || n.id.name === decoderFn) return false;
-    }
-    if (n === iifeStmtAtTop) return false;
-    return true;
-  });
-  traverse(ast, {
-    FunctionDeclaration(p) {
-      const nm = p.node.id?.name;
-      if (nm && knownWrappers.has(nm) && nm !== decoderFn) p.remove();
-    },
-    VariableDeclarator(p) {
-      if (!t.isIdentifier(p.node.id)) return;
-      const nm = p.node.id.name;
-      if (knownWrappers.has(nm) && nm !== decoderFn) p.remove();
-    },
+  // ── 7. Strip dead scaffolding, only where nothing references it ───────────
+  stripScaffolding(ast, programPath, {
+    arrays: usedArrays, decoders, rotators, wrapperPaths,
   });
 
   info.rewritten = generate(ast, { compact: false }).code;
@@ -280,92 +298,101 @@ export function detectAndRewriteStringArray(source: string, filePath: string): S
 }
 
 // ---------------------------------------------------------------------------
-// Pattern detection helpers
+// Pattern detection
 // ---------------------------------------------------------------------------
 
 /**
- * Find the string-array function anywhere in the AST. The shape is:
+ * Every self-rewriting string-array function in the AST. The shape is:
  *   function NAME() {
- *     var arr = [<long string literal array>];
+ *     var arr = [<mostly string literals, > 5 elements>];
  *     NAME = function () { return arr; };
  *     return NAME();
  *   }
- * The array literal must have > 5 elements (filters out incidental small arrays).
+ * The self-rewrite (reassigns its own name, returns a call to itself) is the
+ * obfuscation signal that keeps a benign lookup table + index helper from being
+ * mistaken for scaffolding.
  */
-function findArrayFnDecl(ast: File): t.FunctionDeclaration | null {
-  let found: t.FunctionDeclaration | null = null;
+function findArrayFns(ast: File): ArrayFn[] {
+  const out: ArrayFn[] = [];
   traverse(ast, {
-    FunctionDeclaration(p) {
-      if (found || !p.node.id) return;
-      const hasArray = p.node.body.body.some(s =>
-        t.isVariableDeclaration(s) &&
-        s.declarations[0]?.init &&
-        t.isArrayExpression(s.declarations[0].init) &&
-        s.declarations[0].init.elements.length > 5
-      );
-      if (hasArray) found = p.node;
+    FunctionDeclaration(p: NodePath) {
+      const node = p.node as t.FunctionDeclaration;
+      if (!node.id) return;
+      if (!isSelfRewritingArray(node)) return;
+      const binding = p.scope.getBinding(node.id.name);
+      out.push({ name: node.id.name, path: p, node, binding });
     },
   });
-  return found;
+  return out;
+}
+
+function isSelfRewritingArray(fn: t.FunctionDeclaration): boolean {
+  const name = fn.id!.name;
+  let arrVar: string | null = null;
+  let reassignsSelf = false;
+  let returnsSelfCall = false;
+
+  for (const stmt of fn.body.body) {
+    if (t.isVariableDeclaration(stmt)) {
+      for (const d of stmt.declarations) {
+        if (t.isIdentifier(d.id) && d.init && t.isArrayExpression(d.init) &&
+            isStringArray(d.init)) {
+          arrVar = d.id.name;
+        }
+      }
+    }
+    if (t.isExpressionStatement(stmt) && t.isAssignmentExpression(stmt.expression) &&
+        t.isIdentifier(stmt.expression.left) && stmt.expression.left.name === name &&
+        t.isFunctionExpression(stmt.expression.right)) {
+      reassignsSelf = true;
+    }
+    if (t.isReturnStatement(stmt) && t.isCallExpression(stmt.argument) &&
+        t.isIdentifier(stmt.argument.callee) && stmt.argument.callee.name === name) {
+      returnsSelfCall = true;
+    }
+  }
+  return arrVar !== null && reassignsSelf && returnsSelfCall;
+}
+
+function isStringArray(arr: t.ArrayExpression): boolean {
+  if (arr.elements.length <= 5) return false;
+  let strings = 0;
+  for (const el of arr.elements) if (t.isStringLiteral(el)) strings++;
+  return strings > arr.elements.length / 2;
 }
 
 /**
- * Find the root decoder anywhere in the AST. Accepts two shapes:
- *
- *   (a) Self-rewriting (obfuscator.io ≥ v3):
- *       function NAME(a, b) {
- *         var arr = arrayFn();
- *         return NAME = function (x) { x = x - K; return arr[x]; }, NAME(a, b);
- *       }
- *
- *   (b) Simple-subtract (older obfuscator.io / commercial packers):
- *       function NAME(o, k) {
- *         o = o - 0x1ec;
- *         var n = arrayFn();
- *         var z = n[o];
- *         return z;
- *       }
- *
- * Both call `arrayFn()` and index into it; (a) self-rewrites on first call.
+ * Every root decoder in the AST. Accepts the self-rewriting shape (a) and the
+ * simple-subtract shape (b); both call one of the arrayFns and index into it.
+ * The arrayFn a decoder uses is returned so each pair can be booted together.
  */
-function findRootDecoderDecl(ast: File, arrayFn: string): t.FunctionDeclaration | null {
-  let found: t.FunctionDeclaration | null = null;
+function findDecoderFns(ast: File, arrayNames: Set<string>): DecoderFn[] {
+  const out: DecoderFn[] = [];
   traverse(ast, {
-    FunctionDeclaration(p) {
-      if (found || !p.node.id) return;
-      if (p.node.id.name === arrayFn) return;
-      if (decoderBodyCallsArrayFn(p.node, arrayFn)) found = p.node;
+    FunctionDeclaration(p: NodePath) {
+      const node = p.node as t.FunctionDeclaration;
+      if (!node.id || arrayNames.has(node.id.name)) return;
+      const arrayName = decoderArrayName(node, arrayNames);
+      if (!arrayName) return;
+      const binding = p.scope.getBinding(node.id.name);
+      out.push({ name: node.id.name, path: p, node, binding, arrayName });
     },
   });
-  return found;
+  return out;
 }
 
-function decoderBodyCallsArrayFn(fn: t.FunctionDeclaration, arrayFn: string): boolean {
-  // Shape (a): return SELF = function(...){...}, SELF(...)
-  for (const stmt of fn.body.body) {
-    if (!t.isReturnStatement(stmt)) continue;
-    const seq  = stmt.argument;
-    const head = t.isSequenceExpression(seq) ? seq.expressions[0] :
-                 t.isAssignmentExpression(seq) ? seq : null;
-    if (head && t.isAssignmentExpression(head) &&
-        t.isIdentifier(head.left) && head.left.name === fn.id!.name &&
-        t.isFunctionExpression(head.right)) {
-      return true;
-    }
-  }
+function decoderArrayName(fn: t.FunctionDeclaration, arrayNames: Set<string>): string | null {
+  let arrayName: string | null = null;
+  let indexesResult = false;
 
-  // Shape (b): body somewhere calls arrayFn() and indexes into the result.
-  let callsArr = false, indexesResult = false;
   for (const stmt of fn.body.body) {
     if (t.isVariableDeclaration(stmt)) {
       for (const d of stmt.declarations) {
         if (d.init && t.isCallExpression(d.init) &&
-            t.isIdentifier(d.init.callee) && d.init.callee.name === arrayFn) {
-          callsArr = true;
+            t.isIdentifier(d.init.callee) && arrayNames.has(d.init.callee.name)) {
+          arrayName = d.init.callee.name;
         }
-        if (d.init && t.isMemberExpression(d.init) && d.init.computed) {
-          indexesResult = true;
-        }
+        if (d.init && t.isMemberExpression(d.init) && d.init.computed) indexesResult = true;
       }
     }
     if (t.isReturnStatement(stmt) && stmt.argument &&
@@ -373,60 +400,184 @@ function decoderBodyCallsArrayFn(fn: t.FunctionDeclaration, arrayFn: string): bo
       indexesResult = true;
     }
   }
-  return callsArr && indexesResult;
+  if (!arrayName) return null;
+
+  // Shape (a): return SELF = function(){...}, SELF(...). The inner function does
+  // the indexing, so `indexesResult` need not be set at the top level.
+  const selfRewrite = fn.body.body.some(stmt => {
+    if (!t.isReturnStatement(stmt)) return false;
+    const seq  = stmt.argument;
+    const head = t.isSequenceExpression(seq) ? seq.expressions[0] :
+                 t.isAssignmentExpression(seq) ? seq : null;
+    return !!head && t.isAssignmentExpression(head) &&
+      t.isIdentifier(head.left) && head.left.name === fn.id!.name &&
+      t.isFunctionExpression(head.right);
+  });
+
+  return selfRewrite || indexesResult ? arrayName : null;
 }
 
 /**
- * Find the rotator/shuffle IIFE call anywhere in the AST. Shape:
+ * Every rotator/shuffle IIFE call anywhere in the AST. Shape:
  *   (function (o, k) { var Ne = decoder, n = o(); while (...) { ... } }(arrayFn, NNN))
- *
- * Looks for any CallExpression whose callee is a FunctionExpression that takes
- * a reference to arrayFn as one of its arguments. Returns the CallExpression
- * node itself (not the wrapping ExpressionStatement) — boot wraps it as needed.
+ * Returns the wrapping ExpressionStatement (when there is one) so it can be
+ * stripped, tagged with the arrayFn it shuffles.
  */
-function findIifeShuffleCall(ast: File, arrayFn: string): t.CallExpression | null {
-  let found: t.CallExpression | null = null;
+function findRotators(ast: File, arrayNames: Set<string>): Rotator[] {
+  const out: Rotator[] = [];
   traverse(ast, {
-    CallExpression(p) {
-      if (found) return;
-      const node = p.node;
+    CallExpression(p: NodePath) {
+      const node = p.node as t.CallExpression;
       if (!t.isFunctionExpression(node.callee)) return;
-      const passesArrayFn = node.arguments.some(a =>
-        t.isIdentifier(a) && a.name === arrayFn);
-      if (passesArrayFn) found = node;
+      const arrayArg = node.arguments.find((a: Node) => t.isIdentifier(a) && arrayNames.has(a.name));
+      if (!arrayArg) return;
+      const stmtPath = p.parentPath && p.parentPath.isExpressionStatement() ? p.parentPath : null;
+      out.push({ call: node, stmtPath, arrayName: (arrayArg as t.Identifier).name });
     },
   });
-  return found;
+  return out;
 }
 
-function getFnName(node: t.Function, parent: t.Node | null | undefined): string | null {
-  if (t.isFunctionDeclaration(node) && node.id) return node.id.name;
-  if ((t.isFunctionExpression(node) || t.isArrowFunctionExpression(node)) &&
-      parent && t.isVariableDeclarator(parent) && t.isIdentifier(parent.id)) {
-    return parent.id.name;
+/**
+ * A wrapper is a function whose body is (optionally) a few local const
+ * declarations followed by a single `return <callee>(…)`, where <callee> binds
+ * to a decoder/alias/wrapper (directly, or through a local const alias).
+ */
+function isWrapperShape(fnPath: NodePath, resolvable: Set<Binding>): boolean {
+  const node = fnPath.node as t.Function;
+  if (!t.isBlockStatement(node.body)) return false;
+  const body = node.body.body;
+  if (body.length === 0) return false;
+  for (let i = 0; i < body.length - 1; i++) {
+    if (!t.isVariableDeclaration(body[i])) return false;
   }
+  const ret = body[body.length - 1];
+  if (!t.isReturnStatement(ret) || !t.isCallExpression(ret.argument)) return false;
+  const callee = ret.argument.callee;
+  if (!t.isIdentifier(callee)) return false;
+
+  const binding = fnPath.scope.getBinding(callee.name);
+  if (!binding) return false;
+  if (resolvable.has(binding)) return true;
+
+  // One level of local const alias: `const d = decoder; return d(...)`.
+  const decl = binding.path && binding.path.node;
+  if (decl && t.isVariableDeclarator(decl) && t.isIdentifier(decl.init)) {
+    const inner = binding.path.scope.getBinding(decl.init.name);
+    if (inner && resolvable.has(inner)) return true;
+  }
+  return false;
+}
+
+function uniqueNames(m: Map<Binding, string>): string[] {
+  const names = new Set<string>();
+  for (const b of m.keys()) {
+    const id = b.identifier;
+    if (id && t.isIdentifier(id)) names.add(id.name);
+  }
+  return [...names];
+}
+
+// ---------------------------------------------------------------------------
+// Scaffolding removal (reference-aware)
+// ---------------------------------------------------------------------------
+
+interface Scaffold {
+  arrays:   ArrayFn[];
+  decoders: DecoderFn[];
+  rotators: Rotator[];
+  wrapperPaths: Map<string, NodePath>;
+}
+
+/**
+ * Remove the obfuscator scaffolding, but only a declaration that nothing still
+ * references after substitution. arrayFns, decoders and rotators are stripped
+ * only at program-body level (nested scaffolding is left in place — safer);
+ * wrapper declarations are stripped at any depth. A rotator is tied to its
+ * arrayFn: it stays whenever the arrayFn stays, so remaining decoder calls still
+ * see the rotated array.
+ */
+function stripScaffolding(ast: File, programPath: NodePath, s: Scaffold): void {
+  const named: { node: Node; path: NodePath; array?: boolean }[] = [];
+  for (const a of s.arrays)   if (isTopLevel(a.path))   named.push({ node: a.node, path: a.path, array: true });
+  for (const d of s.decoders) if (isTopLevel(d.path))   named.push({ node: d.node, path: d.path });
+  for (const [, p] of s.wrapperPaths) {
+    const declPath = wrapperDeclPath(p);
+    if (declPath) named.push({ node: declPath.node, path: declPath });
+  }
+
+  const rotatorPaths = new Map<Node, NodePath>();
+  const rotatorsByArray = new Map<Node, Node[]>();
+  for (const r of s.rotators) {
+    if (!r.stmtPath || !isTopLevel(r.stmtPath)) continue;
+    const arr = s.arrays.find(a => a.name === r.arrayName && isTopLevel(a.path));
+    if (!arr) continue;
+    rotatorPaths.set(r.stmtPath.node, r.stmtPath);
+    const list = rotatorsByArray.get(arr.node) ?? [];
+    list.push(r.stmtPath.node);
+    rotatorsByArray.set(arr.node, list);
+  }
+
+  if (named.length === 0 && rotatorPaths.size === 0) return;
+
+  if (programPath && programPath.scope) programPath.scope.crawl();
+
+  const candNodes = new Set<Node>(named.map(n => n.node));
+  const refs = new Map<Node, NodePath[]>();
+  traverse(ast, {
+    Identifier(p: NodePath) {
+      if (!p.isReferencedIdentifier()) return;
+      const b = p.scope.getBinding(p.node.name);
+      if (!b || !b.path) return;
+      const declNode = b.path.node;
+      if (!candNodes.has(declNode)) return;
+      const list = refs.get(declNode) ?? [];
+      list.push(p);
+      refs.set(declNode, list);
+    },
+  });
+
+  const removable = new Set<Node>([...candNodes, ...rotatorPaths.keys()]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const n of named) {
+      if (!removable.has(n.node)) continue;
+      const rs = refs.get(n.node) ?? [];
+      const blocked = rs.some(r => !isInside(r, removable));
+      if (blocked) {
+        removable.delete(n.node);
+        changed = true;
+        if (n.array) for (const rn of rotatorsByArray.get(n.node) ?? []) removable.delete(rn);
+      }
+    }
+  }
+
+  const allPaths: NodePath[] = [...named.map(n => n.path), ...rotatorPaths.values()];
+  for (const pth of allPaths) {
+    if (!removable.has(pth.node)) continue;
+    if (pth.parentPath && isInside(pth.parentPath, removable)) continue;  // removed via an ancestor
+    if (!pth.removed) pth.remove();
+  }
+}
+
+function wrapperDeclPath(innerPath: NodePath): NodePath | null {
+  if (innerPath.isFunctionDeclaration()) return innerPath;
+  if (innerPath.parentPath && innerPath.parentPath.isVariableDeclarator()) return innerPath.parentPath;
   return null;
 }
 
-function isWrapperShape(node: t.Function, knownDecoders: Set<string>): boolean {
-  const body = t.isBlockStatement(node.body) ? node.body.body : null;
-  if (!body || body.length !== 1) return false;
-  const ret = body[0];
-  if (!t.isReturnStatement(ret) || !t.isCallExpression(ret.argument)) return false;
-  const callee = ret.argument.callee;
-  return t.isIdentifier(callee) && knownDecoders.has(callee.name);
+function isTopLevel(p: NodePath): boolean {
+  return !!p && !!p.parentPath && p.parentPath.isProgram();
 }
 
-/** One traversal → map of every named function → its NodePath. */
-function collectFnPaths(ast: File): Map<string, any /* NodePath */> {
-  const paths = new Map<string, any>();
-  traverse(ast, {
-    Function(p) {
-      const n = getFnName(p.node, p.parent);
-      if (n) paths.set(n, p);        // last declaration wins (matches prior findFnPathByName)
-    },
-  });
-  return paths;
+function isInside(p: NodePath, nodes: Set<Node>): boolean {
+  let a = p;
+  while (a) {
+    if (nodes.has(a.node)) return true;
+    a = a.parentPath;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +586,7 @@ function collectFnPaths(ast: File): Map<string, any /* NodePath */> {
 
 type ConstEnv = Record<string, number | string | Record<string, number | string>>;
 
-function collectConstEnv(path: any /* NodePath */): ConstEnv {
+function collectConstEnv(path: NodePath): ConstEnv {
   const env: ConstEnv = {};
   let p = path;
   while (p) {
@@ -445,6 +596,7 @@ function collectConstEnv(path: any /* NodePath */): ConstEnv {
         const bp = binding.path;
         if (!bp || !t.isVariableDeclarator(bp.node)) continue;
         if (bindingName in env) continue;          // inner scopes win
+        if (!binding.constant) continue;           // a reassigned binding is not a constant
         const init = bp.node.init;
         if (!init) continue;
         if (t.isObjectExpression(init)) {
@@ -504,7 +656,7 @@ function inlineEnvIntoFn(fn: t.Function, env: ConstEnv): void {
     : t.variableDeclaration('var', [t.variableDeclarator(t.identifier('__tmp'), fn as any)]);
   const program = t.file(t.program([wrapper]));
   traverse(program, {
-    MemberExpression(p) {
+    MemberExpression(p: NodePath) {
       if (p.node.computed) return;
       if (!t.isIdentifier(p.node.object) || !t.isIdentifier(p.node.property)) return;
       const obj = env[p.node.object.name];
@@ -513,7 +665,7 @@ function inlineEnvIntoFn(fn: t.Function, env: ConstEnv): void {
         p.replaceWith(typeof v === 'number' ? t.valueToNode(v) : t.stringLiteral(v));
       }
     },
-    Identifier(p) {
+    Identifier(p: NodePath) {
       // Don't rewrite ids that aren't value references
       if (p.parent && t.isMemberExpression(p.parent) && p.parent.object !== p.node) return;
       if (p.parent && t.isVariableDeclarator(p.parent) && p.parent.id === p.node) return;
