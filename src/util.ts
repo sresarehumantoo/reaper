@@ -64,9 +64,22 @@ export const DEFANGABLE_IOC_TYPES = new Set<string>([
   'url', 'domain', 'ipv4', 'ipv6', 'email', 'discord-webhook',
 ]);
 
+/**
+ * Free-text IOC types whose value is not itself a single indicator but can
+ * embed a live URL or IP (a command line, a path, a registry value). The whole
+ * value must not be blanket-defanged or the non-network parts get corrupted, so
+ * only the network substrings inside it are rewritten.
+ */
+export const FREETEXT_DEFANG_IOC_TYPES = new Set<string>([
+  'suspicious-command', 'windows-path', 'registry-key',
+]);
+
 /** Render an indicator value, defanging it when enabled and the type warrants. */
 export function renderIocValue(type: string, value: string, enable: boolean): string {
-  return enable && DEFANGABLE_IOC_TYPES.has(type) ? defang(value) : value;
+  if (!enable) return value;
+  if (DEFANGABLE_IOC_TYPES.has(type)) return defang(value);
+  if (FREETEXT_DEFANG_IOC_TYPES.has(type)) return defangText(value);
+  return value;
 }
 
 export type NamedFnKind = 'declaration' | 'expression' | 'arrow';
@@ -116,4 +129,19 @@ export function defang(s: string): string {
     .replace(/\bhttps?:\/\//gi, m => m.replace(/^http/i, 'hxxp').replace('://', '[://]'))
     .replace(/@/g, '[@]')
     .replace(/\./g, '[.]');
+}
+
+const URL_SUBSTR_RE  = /\bhttps?:\/\/[^\s"'<>`)]+/gi;
+const IPV4_SUBSTR_RE = /\b(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)){3}\b/g;
+
+/**
+ * Defang only the network substrings (http(s) URLs and IPv4 addresses) embedded
+ * in a free-text indicator, leaving the rest intact:
+ * `curl http://evil.com/p` → `curl hxxp[://]evil[.]com/p`. URLs are rewritten
+ * first so an address inside a URL isn't defanged twice.
+ */
+export function defangText(s: string): string {
+  return s
+    .replace(URL_SUBSTR_RE, defang)
+    .replace(IPV4_SUBSTR_RE, m => m.replace(/\./g, '[.]'));
 }
