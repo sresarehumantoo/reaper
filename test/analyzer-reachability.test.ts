@@ -3,7 +3,40 @@ import { strict as assert } from 'node:assert';
 import fs from 'fs';
 import path from 'path';
 import { analyzeReachability } from '../src/analyzers/reachability';
-import { withTempDir } from './helpers';
+import { withTempDir, fixture } from './helpers';
+
+const reach = (rel: string, entry?: string[]) =>
+  analyzeReachability(fixture(`reachability/${rel}`), entry);
+const alive = (r: ReturnType<typeof analyzeReachability>) => r.aliveFns.map(f => f.name).sort();
+const dead  = (r: ReturnType<typeof analyzeReachability>) => r.deadFns.map(f => f.name).sort();
+
+test('reachability auto: uncalled fn is dead, top-level-reached cycle is alive', () => {
+  const r = reach('auto-uncalled.js');
+  assert.ok(r.autoDetected);
+  assert.deepEqual(alive(r), ['ping', 'pong'], 'ping/pong reached from ping(3)');
+  assert.deepEqual(dead(r), ['never'], 'never is referenced by nobody');
+  assert.ok(r.uncalledFns.includes('never'));
+});
+
+test('reachability auto: top-level call seeds a recursive cycle', () => {
+  const r = reach('cycle-toplevel.js');
+  assert.deepEqual(alive(r), ['a', 'b']);
+  assert.deepEqual(dead(r), []);
+});
+
+test('reachability --entry t: refs merge across shadowed definitions', () => {
+  const r = reach('shadowed-name.js', ['t']);
+  assert.ok(alive(r).includes('helper'), 'helper reached via the second `t`');
+  assert.ok(!dead(r).includes('helper'));
+});
+
+test('reachability --entry main: edges from class methods and field inits', () => {
+  const r = reach('class-methods.js', ['main']);
+  const a = alive(r);
+  assert.ok(a.includes('helper'), 'called from a method body');
+  assert.ok(a.includes('fieldHelper'), 'called from a field initializer');
+  assert.deepEqual(dead(r), [], 'nothing dead under --entry main');
+});
 
 test('reachability: folded strings attach only to their enclosing dead fn', async () => {
   const src = [

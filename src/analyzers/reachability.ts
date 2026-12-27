@@ -14,7 +14,7 @@
 import fs from 'fs';
 import { parseCode, readSourceCapped } from '../parser';
 import { buildCallGraph } from '../graph/callgraph';
-import { computeReachability, detectEntryPoints } from '../graph/reachability';
+import { computeReachability, detectEntryPoints, findUncalledFns } from '../graph/reachability';
 import { captureEvalScope } from './evalscope';
 import { detectPacker } from './packer';
 import { foldStrings } from './strfold';
@@ -81,11 +81,13 @@ export function analyzeReachability(
   // ── Step 2: static call graph from the file's own AST ────────────────────
   let staticGraph: CallGraph         = new Map();
   let staticMeta:  Map<string, FnMeta> = new Map();
+  let staticModuleRefs: Set<string>  = new Set();
   if (outerAst) {
     try {
-      const result = buildCallGraph(outerAst);
-      staticGraph  = result.graph;
-      staticMeta   = result.meta;
+      const result    = buildCallGraph(outerAst);
+      staticGraph      = result.graph;
+      staticMeta       = result.meta;
+      staticModuleRefs = result.moduleRefs;
     } catch { /* fall through with empty graph */ }
   }
 
@@ -93,6 +95,7 @@ export function analyzeReachability(
   const evalResult  = captureEvalScope(filePath);
   const mergedGraph: CallGraph          = new Map(staticGraph);
   const mergedMeta:  Map<string, FnMeta> = new Map(staticMeta);
+  const mergedModuleRefs: Set<string>   = new Set(staticModuleRefs);
   // Map layer index → { source, parsed AST }. Parsing each layer ONCE here
   // and reusing the AST for both call-graph and string-folding passes below.
   const layerAsts: Map<string, { src: string; ast: File }> = new Map();
@@ -106,7 +109,8 @@ export function analyzeReachability(
     layerAsts.set(`eval${layer.index}`, { src: layer.source, ast: layerAst });
 
     try {
-      const { graph: lg, meta: lm } = buildCallGraph(layerAst);
+      const { graph: lg, meta: lm, moduleRefs: lmr } = buildCallGraph(layerAst);
+      for (const r of lmr) mergedModuleRefs.add(r);
       for (const [fn, refs] of lg) {
         if (!mergedGraph.has(fn)) {
           mergedGraph.set(fn, refs);
@@ -120,7 +124,6 @@ export function analyzeReachability(
   }
 
   // ── Step 4: resolve entry points ─────────────────────────────────────────
-  const allRoots  = detectEntryPoints(mergedGraph);
   let roots:        string[];
   let autoDetected: boolean;
   let uncalledFns:  string[];
@@ -128,13 +131,14 @@ export function analyzeReachability(
   if (entryPoints && entryPoints.length > 0) {
     roots        = entryPoints;
     autoDetected = false;
-    // Functions that have no callers but were NOT supplied as entry points
-    uncalledFns  = allRoots.filter(r => !roots.includes(r));
+    // Functions nobody references, that were NOT supplied as entry points:
+    // likely-dead code the caller may have missed.
+    uncalledFns  = findUncalledFns(mergedGraph, mergedModuleRefs).filter(r => !roots.includes(r));
   } else {
-    // Auto-detect: use ALL roots as entry points
-    roots        = allRoots;
+    // Auto-detect: seed from what top-level executed code reaches.
+    roots        = detectEntryPoints(mergedGraph, mergedModuleRefs);
     autoDetected = true;
-    uncalledFns  = [];
+    uncalledFns  = findUncalledFns(mergedGraph, mergedModuleRefs);
   }
 
   // ── Step 5: BFS reachability ──────────────────────────────────────────────
