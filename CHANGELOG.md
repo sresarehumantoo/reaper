@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-27
+
+### Security
+
+- **Eval-scope worker can no longer reach the host process.** `console.log.constructor('return process')()` returned the real host `process` object; the fix defines all helpers inside the VM realm via `vm.runInContext` over a bare `Object.create(null)` context, so every constructor chain resolves to the realm's own `Function`. Node's `--permission` model is now applied to worker spawns as defense in depth.
+
 ### Fixed
 
 - **String-array rewriter is now scope-aware and correct on several classes of input it used to mangle.** Matching of decoders, wrappers and aliases keys on Babel bindings (binding identity) instead of names, so a same-named identifier in an unrelated scope is no longer mistaken for scaffolding: `function B(e){return e(2)}` is no longer deleted because `e` is a decoder alias elsewhere, and `var w = document.title` keeps its declaration even when a wrapper is also named `w`. Specifically:
@@ -29,6 +35,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Real loaders scored CLEAN.** Constant folding ran before detection, so `atob`, `String.fromCharCode` and bracket sinks (`window["eval"]`, `["constructor"]["constructor"]`) were collapsed to plain source before the analyzers saw them (`window["ev"+"al"]()` → `window.eval()`, matching no rule). Findings and the new static signals are now collected from both the raw (un-folded) and folded forms and merged, so folding stays a recovery aid instead of erasing evidence. `detectPacker` now runs as part of triage (p,a,c,k,e,d payloads previously scored 0), and a decode result flowing into a code-execution sink (`atob`/`fromCharCode`/decoder → `eval`/`Function`/string timer) is scored as a correlated loader pattern. The committed ClickFix sample moves from CLEAN to SUSPICIOUS.
   - **Benign code scored MALICIOUS.** Network indicators (URL/domain/IP) now count toward the verdict only alongside another signal, so a file whose only indicators are links no longer reaches suspicious. Command signatures (`curl -`, `IEX`, `-nop`, `reg add`) require a corroborating interpreter/encoded invocation, a two-plus LOLBin chain, or an execution context, so they no longer fire on prose or help text, and their standalone weight is lower. A long or high-entropy string literal is no longer treated as decode evidence on its own.
   - **Decode/fold failures were swallowed as clean.** The string-array worker error (including a decoder that times out, and a missing `.cjs` worker) and constant-fold errors are copied into the report, and a would-be-clean verdict is floored at `unknown` (not `clean`, which reads as safe) whenever a decode or fold step failed.
+- **Constant folding no longer mishandles shadowed builtins, side effects, or invalid input.** `atob` and `parseInt` with a locally shadowed name are left unfolded. Invalid base64 (`atob("@@@@")`) and non-literal or out-of-range radix (`parseInt("11", radix)`) survive instead of silently producing wrong values. Calls with side-effecting extra arguments keep the side effect. `![]` and `!![]` still fold correctly.
+- **IOC extraction: better precision and recall.** New patterns: compressed IPv6, Telegram bot URLs, UNC paths, `wss://`/`ftp://` schemes, `iex(irm ...)` download cradles, `-enc` with UTF-16LE base64, short padded base64, `github.io` subdomains, `storage.googleapis.com`. Precision: `12:34:56` and MAC addresses no longer match as IPv6, `0xffffffff` is not an EVM selector, PropellerAds placement keys pass base58check and are not BTC addresses. All new regexes verified linear on 1-5 MB pathological input.
+- **Reachability analysis seeds from actual entry points.** Auto-mode detects which functions top-level code calls and walks from there, instead of treating every function with no in-edges as a root (which inverted the analysis). Mutual recursion, shadowed names, and class method/field edges are handled correctly.
+- **HTML files are analyzed.** `<script>` tags (inline and external `src=`), `data:` URIs (including multiline base64), and legacy `<!-- ... //-->` commented scripts are extracted. Findings map back to the origin page and line. Same-basename files in different directories no longer collide.
+- **Reporter output is safe and `--defang` is complete.** ANSI escape sequences from sample content are stripped before console output. `--defang` brackets dots and rewrites schemes in all reporter formats.
+- **CLI exit codes are consistent.** Exit 1 on findings or parse failure across all modes. SARIF reports `executionSuccessful: false` on failure. Unparseable files no longer silently exit 0. `--rewrite` output names are unique when inputs share a basename.
+- **Sandbox pipeline: timeout kills, colon-safe filenames, relative `--output-dir`.** `--init` plus named containers plus a cleanup trap ensure no orphaned Docker containers on timeout or host-side kill. Samples with colons in the filename are copied to a safe path before mounting. `--output-dir` is resolved to an absolute path before `cd`. Static-scan exit codes propagate correctly (0 and 1 tolerated, 2+ fatal).
+
+### Changed
+
+- **Docs and CI housekeeping.** Dead code removed (`deobf.mjs`, `BTC_LEGACY_RE`, unused imports). `noUnusedLocals` and `noUnusedParameters` enforced in tsconfig. GitHub Actions pinned to SHA. README and CONTRIBUTING updated for accuracy.
+- **Dependencies:** commander 15.0.0 → 15.1.0, tldts 7.4.19 → 7.6.9, tsx 4.23.15 → 4.23.16, Babel group patch update, `@types/node` 22.20.5 → 22.20.7.
 
 ## [0.4.1] - 2026-10-24
 
