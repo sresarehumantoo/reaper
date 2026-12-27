@@ -124,7 +124,7 @@ Initial public release.
 
 ### Added
 
-- **Static analyzers.** Unused imports, unused variables, unused functions, unused exports, unreachable code after `return` / `throw`, dead branches via constant folding, obfuscation patterns (`eval`, `new Function`, `setTimeout("...")`, `atob`, `String.fromCharCode`, bracket access to dangerous identifiers, high-entropy literals, hex/unicode escape density).
+- **Static analyzers.** Unused imports, unused variables, unused functions, unreachable code after `return` / `throw`, dead branches via constant folding, obfuscation patterns (`eval`, `new Function`, `setTimeout("...")`, `atob`, `String.fromCharCode`, bracket access to dangerous identifiers, high-entropy literals, hex/unicode escape density).
 - **Cross-scope reachability.** Call-graph BFS from auto-detected or user-supplied entry points, eval-aware scope capture, `p,a,c,k,e,r` static unpack, string folding inside dead function bodies.
 - **obfuscator.io string-array rewriter.** Detects the array-fn + decoder + IIFE-shuffle + wrapper-fn pattern (including nested wrappers), boots the decoder in a vm, inlines enclosing-scope const lookups, substitutes every wrapper call with its plaintext string, and emits a fully rewritten `.deobf.js`.
 - **XOR-loop decoder recovery.** Detects the canonical XOR decode loop and, when callers pass string-literal arguments, statically recovers the plaintext into the finding message.

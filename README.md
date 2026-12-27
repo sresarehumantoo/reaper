@@ -22,7 +22,7 @@ Originally built to triage JS malware samples - packed payloads, eval layers, ch
 ## What it does
 
 **Static analysis (Babel-based AST):**
-- Unused imports, variables, functions, and exports
+- Unused imports, variables, and functions
 - Unreachable code after `return` / `throw`
 - Dead branches via constant folding (`if (false)`, `1 === 2`, etc.)
 - Obfuscation patterns: `eval`, `new Function`, `setTimeout("...")`, `atob`, `String.fromCharCode(...)`, bracket access to `['eval']`/`['constructor']`, high-entropy string literals, hex/unicode escape density

@@ -16,7 +16,6 @@ const RULE_DESCRIPTIONS: Record<FindingType, { short: string; full: string }> = 
   'unused-import':       { short: 'Unused import',        full: 'An import statement whose imported name is never referenced in the module.' },
   'unused-variable':     { short: 'Unused variable',      full: 'A declared variable that is never read.' },
   'unused-function':     { short: 'Unused function',      full: 'A declared function that is never called or referenced.' },
-  'unused-export':       { short: 'Unused export',        full: 'An exported binding with no detectable importer.' },
   'unreachable':         { short: 'Unreachable code',     full: 'Code positioned after an unconditional return, throw, or break that can never execute.' },
   'dead-branch':         { short: 'Dead branch',          full: 'A branch whose condition is provably constant after fold; the unreachable side is dead.' },
   'eval-usage':          { short: 'Direct eval / Function constructor', full: 'A direct eval() call or new Function() — common malware payload execution vector.' },
