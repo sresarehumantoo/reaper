@@ -80,6 +80,10 @@ const EVM_ADDR_RE   = /\b0x[0-9a-fA-F]{40}\b/g;
 const EMAIL_RE      = /\b[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){0,10}\.[a-z]{2,24}\b/gi;
 const BASE64_RE     = /\b[A-Za-z0-9+/]{80,}={0,2}/g;
 const TELEGRAM_RE   = /\b\d{8,10}:[A-Za-z0-9_-]{35}\b/g;
+// Same token embedded in a Bot API URL path (`/bot<id>:<secret>/sendMessage`),
+// where the leading `bot` defeats the `\b` before the digits. Capture group 1
+// is the bare token. Lengths are the fixed Bot API shape, so it stays linear.
+const TELEGRAM_URL_RE = /\/bot(\d{8,10}:[A-Za-z0-9_-]{35})\b/g;
 const DISCORD_WH_RE = /\bhttps?:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d+\/[A-Za-z0-9_-]+/gi;
 const AWS_KEY_RE    = /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{16}\b/g;
 const JWT_RE        = /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
@@ -88,6 +92,11 @@ const BTC_BECH32_RE = /\bbc1[a-z0-9]{25,87}\b/g;
 const BTC_LEGACY_RE = /\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b/g;
 const XMR_RE        = /\b[48][0-9AB][1-9A-HJ-NP-Za-km-z]{93}\b/g;
 const WIN_PATH_RE   = /\b[A-Za-z]:\\(?:[^\\\/:*?"<>|\r\n]+\\)*[^\\\/:*?"<>|\r\n]+/g;
+// UNC path: \\server\share\optional\segments. Server label and each path
+// segment are bounded, and the segment repetition is capped ({0,64}), so a long
+// backslash run can't be rescanned at every offset. Segments exclude backslash,
+// so they can't overlap.
+const UNC_PATH_RE   = /\\\\[A-Za-z0-9._$-]{1,63}\\[^\\\/:*?"<>|\r\n]{1,255}(?:\\[^\\\/:*?"<>|\r\n]{1,255}){0,64}/g;
 const REG_KEY_RE    = /\b(?:HKEY_(?:LOCAL_MACHINE|CURRENT_USER|CLASSES_ROOT|USERS|CURRENT_CONFIG)|HKLM|HKCU|HKCR|HKU)\\[^\r\n"']{3,}/g;
 
 // Distinctive substrings of living-off-the-land / dropper command lines.
@@ -239,7 +248,8 @@ function createScanner() {
     if (/^0x[0-9a-fA-F]{8}$/.test(value)) add('evm-selector', value, loc, context);
 
     // ── Secrets / credentials ──────────────────────────────────────────────
-    for (const m of value.matchAll(TELEGRAM_RE)) add('telegram-bot-token', m[0], loc, context ?? 'exfil/c2');
+    for (const m of value.matchAll(TELEGRAM_RE))     add('telegram-bot-token', m[0], loc, context ?? 'exfil/c2');
+    for (const m of value.matchAll(TELEGRAM_URL_RE)) add('telegram-bot-token', m[1], loc, context ?? 'exfil/c2');
     for (const m of value.matchAll(AWS_KEY_RE))  add('aws-key', m[0], loc, context);
     for (const m of value.matchAll(JWT_RE))      add('jwt', m[0], loc, context);
     if (PEM_RE.test(value)) { PEM_RE.lastIndex = 0; add('private-key', value.slice(0, 64) + '…', loc, context); }
@@ -247,6 +257,9 @@ function createScanner() {
     // ── Host indicators ─────────────────────────────────────────────────────
     for (const m of value.matchAll(REG_KEY_RE))  add('registry-key', m[0], loc, context);
     for (const m of value.matchAll(WIN_PATH_RE)) {
+      if (m[0].length >= 6) add('windows-path', m[0], loc, context);
+    }
+    for (const m of value.matchAll(UNC_PATH_RE)) {
       if (m[0].length >= 6) add('windows-path', m[0], loc, context);
     }
 

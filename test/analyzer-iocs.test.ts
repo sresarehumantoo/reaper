@@ -207,3 +207,17 @@ test('iocs: filenames and identifiers are not domains', () => {
     assert.ok(!iocsFor(`const s = '${s}';`).some(x => x.type === 'domain'), `${s} must not be a domain`);
   }
 });
+
+test('iocs: Telegram token inside a bot API URL path is extracted', () => {
+  const token = '1234567890:' + 'A'.repeat(35);
+  const i = iocsFor(`fetch('https://api.telegram.org/bot${token}/sendMessage')`);
+  assert.ok(i.some(x => x.type === 'telegram-bot-token' && x.value === token),
+    `got: ${i.filter(x => x.type === 'telegram-bot-token').map(x => x.value).join(', ')}`);
+});
+
+test('iocs: UNC path is extracted as a windows-path', () => {
+  const unc = String.raw`\\fileserver\share\stage\payload.bin`;
+  const i = iocsFor(`const p = ${JSON.stringify(unc)};`);
+  assert.ok(i.some(x => x.type === 'windows-path' && x.value === unc),
+    `got: ${i.filter(x => x.type === 'windows-path').map(x => x.value).join(', ')}`);
+});
