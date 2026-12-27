@@ -1,6 +1,7 @@
 import chalk from 'chalk';
 import path from 'path';
 import type { ReachabilityReport } from '../analyzers/reachability';
+import { sanitizeTerminal } from '../util';
 
 export function printReachability(reports: ReachabilityReport[], cwd: string): void {
   console.log();
@@ -29,7 +30,7 @@ export function printReachability(reports: ReachabilityReport[], cwd: string): v
           chalk.dim(` — base ${p.base}, ${p.count} tokens, ${p.keys.length} keys`)
         );
         if (p.unpacked) {
-          console.log(`  ${chalk.dim('unpacked:')} ${chalk.white(p.unpacked.slice(0, 200))}` +
+          console.log(`  ${chalk.dim('unpacked:')} ${chalk.white(sanitizeTerminal(p.unpacked.slice(0, 200)))}` +
             (p.unpacked.length > 200 ? chalk.dim('…') : ''));
         }
         if (p.error) console.log(chalk.red(`  unpack error: ${p.error}`));
@@ -94,8 +95,8 @@ export function printReachability(reports: ReachabilityReport[], cwd: string): v
         for (const s of fn.reconstructed) {
           if (s.pieces < 2) continue; // only show multi-part reconstructions
           console.log(
-            `    ${chalk.yellow('↳')} ${chalk.dim(s.varName + ' =')} ` +
-            chalk.green.bold(`"${s.value}"`) +
+            `    ${chalk.yellow('↳')} ${chalk.dim(sanitizeTerminal(s.varName) + ' =')} ` +
+            chalk.green.bold(`"${sanitizeTerminal(s.value)}"`) +
             chalk.dim(` (${s.pieces} parts)`)
           );
         }
@@ -130,7 +131,7 @@ export function printReachability(reports: ReachabilityReport[], cwd: string): v
       console.log(chalk.dim('  ' + '─'.repeat(48)));
       for (const s of allReconstructed) {
         console.log(
-          `  ${chalk.yellow('⚑')} ${chalk.dim(s.varName + ':')} ${chalk.green.bold('"' + s.value + '"')} ` +
+          `  ${chalk.yellow('⚑')} ${chalk.dim(sanitizeTerminal(s.varName) + ':')} ${chalk.green.bold('"' + sanitizeTerminal(s.value) + '"')} ` +
           chalk.dim(`(${s.pieces} fragments)`)
         );
       }

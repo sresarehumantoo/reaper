@@ -1,7 +1,7 @@
 import chalk from 'chalk';
 import path from 'path';
 import { verdictRank, type TriageReport, type Verdict } from '../triage';
-import { renderIocValue, locLabel } from '../util';
+import { renderIocValue, locLabel, sanitizeTerminal } from '../util';
 
 const VERDICT_STYLE: Record<Verdict, (s: string) => string> = {
   clean:      chalk.green,
@@ -34,7 +34,7 @@ export function printTriage(reports: TriageReport[], cwd: string, opts: TriagePr
     if (r.findings.length) {
       console.log(chalk.bold(`  findings (${r.findings.length}):`));
       for (const f of r.findings.slice(0, 12)) {
-        console.log(`    ${chalk.dim(locLabel(f.line, f.column).padEnd(8))}${chalk.bold(`[${f.type}]`)} ${f.message}`);
+        console.log(`    ${chalk.dim(locLabel(f.line, f.column).padEnd(8))}${chalk.bold(`[${f.type}]`)} ${sanitizeTerminal(f.message)}`);
       }
       if (r.findings.length > 12) console.log(chalk.dim(`    … ${r.findings.length - 12} more`));
     }
@@ -42,8 +42,8 @@ export function printTriage(reports: TriageReport[], cwd: string, opts: TriagePr
     if (r.iocs.length) {
       console.log(chalk.bold(`  iocs (${r.iocs.length}):`));
       for (const i of r.iocs.slice(0, 20)) {
-        const v = renderIocValue(i.type, i.value, defang);
-        const ctx = i.context ? chalk.dim(`  (${i.context})`) : '';
+        const v = sanitizeTerminal(renderIocValue(i.type, i.value, defang));
+        const ctx = i.context ? chalk.dim(`  (${sanitizeTerminal(i.context)})`) : '';
         console.log(`    ${chalk.bold(`[${i.type.padEnd(18)}]`)} ${v}${ctx}`);
       }
       if (r.iocs.length > 20) console.log(chalk.dim(`    … ${r.iocs.length - 20} more`));
