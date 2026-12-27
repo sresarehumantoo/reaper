@@ -186,3 +186,24 @@ test('iocs: a clock time is not an IPv6 address', () => {
 test('iocs: a MAC address is not an IPv6 address', () => {
   assert.ok(!iocsFor("const m = '00:11:22:33:44:55';").some(x => x.type === 'ipv6'));
 });
+
+test('iocs: bare *.github.io domain surfaces (private suffix)', () => {
+  const i = iocsFor("const h = 'payload.evil-stage.github.io';");
+  assert.ok(i.some(x => x.type === 'domain' && x.value === 'payload.evil-stage.github.io'),
+    `got: ${i.filter(x => x.type === 'domain').map(x => x.value).join(', ')}`);
+});
+
+test('iocs: storage.googleapis.com surfaces despite the googleapis denylist', () => {
+  const i = iocsFor("const h = 'storage.googleapis.com';");
+  assert.ok(i.some(x => x.type === 'domain' && x.value === 'storage.googleapis.com'),
+    `got: ${i.filter(x => x.type === 'domain').map(x => x.value).join(', ')}`);
+  // ...while ordinary googleapis CDN noise stays suppressed.
+  const j = iocsFor("const h = 'fonts.googleapis.com';");
+  assert.ok(!j.some(x => x.type === 'domain'));
+});
+
+test('iocs: filenames and identifiers are not domains', () => {
+  for (const s of ['user.name', 'setup.sh', 'README.md', 'app.log', 'index.js']) {
+    assert.ok(!iocsFor(`const s = '${s}';`).some(x => x.type === 'domain'), `${s} must not be a domain`);
+  }
+});

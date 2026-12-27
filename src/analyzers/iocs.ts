@@ -104,8 +104,23 @@ const COMMAND_SIGNATURES = [
 const DOMAIN_DENYLIST = new Set([
   'w3.org', 'gmpg.org', 'wordpress.org',
   'fontawesome.com', 'jquery.com', 'jquery.org',
-  'github.com', 'github.io', 'githubusercontent.com',
+  'github.com', 'githubusercontent.com',
   'json-schema.org', 'schema.org', 'googleapis.com', 'gstatic.com',
+]);
+
+// Full hostnames that must surface even when their registrable domain is
+// denylisted (shared-hosting providers routinely abused for payload staging).
+// Matched against the host itself and any subdomain of it.
+const DOMAIN_ALLOWLIST = [
+  'storage.googleapis.com',
+];
+
+// Public suffixes that are also ordinary file extensions / identifier tails, so
+// a bare `foo.sh` / `README.md` / `user.name` token is far more likely a path
+// or property than a C2 host. These are only suppressed as *bare domains*; the
+// same string inside a URL is still captured as a `url`.
+const FILE_EXT_SUFFIXES = new Set([
+  'sh', 'md', 'name', 'log',
 ]);
 
 const MAX_DECODE_DEPTH = 2;
@@ -195,7 +210,13 @@ function createScanner() {
       if (urlHosts.has(d)) continue;
       const parsed = parseDomain(d);
       const registrable = parsed.domain;
-      if (!registrable || !parsed.isIcann) continue;          // not a real public domain
+      // Needs a real public suffix. ICANN suffixes are real domains; PSL private
+      // suffixes (github.io, blogspot.com, …) are abused hosting, so keep those.
+      if (!registrable || !(parsed.isIcann || parsed.isPrivate)) continue;
+      // Abused shared-hosting hosts win over the registrable-domain denylist.
+      if (isAllowlistedHost(d)) { add('domain', d, loc, context); continue; }
+      // `foo.sh` / `README.md` / `user.name` look like paths/identifiers.
+      if (parsed.publicSuffix && FILE_EXT_SUFFIXES.has(parsed.publicSuffix)) continue;
       if (DOMAIN_DENYLIST.has(registrable)) continue;
       if (urlHosts.has(registrable)) continue;
       add('domain', d, loc, context);
@@ -296,6 +317,14 @@ function tryDecodeBase64(blob: string): string | null {
     if ((c >= 32 && c < 127) || c === 9 || c === 10 || c === 13) printable++;
   }
   return printable / decoded.length > 0.85 ? decoded : null;
+}
+
+// A full hostname equal to, or a subdomain of, an allowlisted host.
+function isAllowlistedHost(host: string): boolean {
+  for (const h of DOMAIN_ALLOWLIST) {
+    if (host === h || host.endsWith('.' + h)) return true;
+  }
+  return false;
 }
 
 // Hint about WHERE this string is used — property name, call it's an argument
