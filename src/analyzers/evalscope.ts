@@ -72,6 +72,7 @@ export function captureEvalScope(filePath: string): EvalScopeResult {
     argv:           [filePath],
     timeoutMs:      CHILD_TIMEOUT_MS,
     maxOutputBytes: MAX_OUTPUT_BYTES,
+    allowFsRead:    [path.resolve(filePath)],
   });
   if (run.error || !run.stdout) {
     return { layers: [], globals: [], error: run.error ?? 'worker produced no output' };
