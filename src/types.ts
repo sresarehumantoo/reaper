@@ -20,6 +20,9 @@ export interface Finding {
   endLine?: number;
   message: string;
   confidence: Confidence;
+  // For a script extracted from an HTML page: which script within the page
+  // (e.g. "script-0", "data-uri-1"). `file`/`line` already point at the page.
+  originTag?: string;
 }
 
 export interface AnalyzerOptions {

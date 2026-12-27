@@ -47,7 +47,7 @@ export function printFindings(result: ReaperResult, cwd: string): void {
   // Group by file
   const byFile = new Map<string, Finding[]>();
   for (const f of result.findings) {
-    const rel = path.relative(cwd, f.file);
+    const rel = path.relative(cwd, f.file) + (f.originTag ? `#${f.originTag}` : '');
     if (!byFile.has(rel)) byFile.set(rel, []);
     byFile.get(rel)!.push(f);
   }
