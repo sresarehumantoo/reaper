@@ -50,6 +50,35 @@ export function renderIocValue(type: string, value: string, enable: boolean): st
   return enable && DEFANGABLE_IOC_TYPES.has(type) ? defang(value) : value;
 }
 
+/**
+ * Collect the names referenced from TypeScript type positions: type
+ * annotations, generic arguments, `typeof` queries, and class/interface
+ * heritage clauses. @babel/traverse 8 does not create value references for
+ * identifiers that appear only inside a type annotation, so a binding used
+ * only as a type looks unreferenced. The unused-import and unused-variable
+ * analyzers consult this set before reporting a binding as dead.
+ */
+export function collectTypeReferencedNames(ast: File): Set<string> {
+  const names = new Set<string>();
+
+  const addEntity = (entity: t.Node | null | undefined): void => {
+    let node: any = entity;
+    while (node && node.type === 'TSQualifiedName') node = node.left;
+    if (node && node.type === 'Identifier') names.add(node.name);
+  };
+
+  traverse(ast, {
+    TSTypeReference(path) {
+      addEntity(path.node.typeName);
+    },
+    TSTypeQuery(path) {
+      addEntity(path.node.exprName as unknown as t.Node);
+    },
+  });
+
+  return names;
+}
+
 export type NamedFnKind = 'declaration' | 'expression' | 'arrow';
 
 export interface NamedFn {
