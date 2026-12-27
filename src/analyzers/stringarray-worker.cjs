@@ -16,7 +16,7 @@
  * full CPU/heap until the parent's wall-clock kill, hence the child boundary.
  *
  * Protocol (stdin → stdout, both JSON):
- *   in : { boot: string, decoder: string,
+ *   in : { boot: string, decoders: string[],         // one or more root decoders
  *          wrappers: string[],                       // each a var/function decl
  *          calls: [{ id: number, target: string, args: (string|number)[] }] }
  *   out: { ok: boolean, error: string|null,
@@ -41,19 +41,19 @@ try {
   emit({ ok: false, error: 'bad worker input: ' + (e && e.message), results: [] });
 }
 
-const { boot, decoder, wrappers = [], calls = [] } = input || {};
+const { boot, decoders = [], wrappers = [], calls = [] } = input || {};
 
 const ctx = vm.createContext(Object.create(null));
 
-// ── Boot: array fn + decoder + rotator IIFE ────────────────────────────────
+// ── Boot: array fn(s) + decoder(s) + rotator IIFE(s) ───────────────────────
 try {
   vm.runInContext(String(boot), ctx, { timeout: VM_TIMEOUT_MS });
 } catch (e) {
   emit({ ok: false, error: 'vm boot failed: ' + (e && e.message), results: [] });
 }
 
-if (typeof ctx[decoder] !== 'function') {
-  emit({ ok: false, error: 'decoder not callable after boot', results: [] });
+if (!decoders.some(name => typeof ctx[name] === 'function')) {
+  emit({ ok: false, error: 'no decoder callable after boot', results: [] });
 }
 
 // ── Materialise wrappers (one failing wrapper must not abort the rest) ──────
