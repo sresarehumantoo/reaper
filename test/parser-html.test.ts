@@ -73,6 +73,56 @@ test('scanHtml: event handlers become scripts, remote src/iframe URLs become ref
   });
 });
 
+test('scanHtml: legacy <!-- ... //--> commented script is extracted, not dropped', async () => {
+  // Browsers run these; the old whole-file comment strip blanked the body so
+  // `if (!body.trim())` dropped it entirely.
+  await withTempDir(dir => {
+    const file = path.join(dir, 'legacy.html');
+    fs.writeFileSync(file, [
+      '<html><body>',
+      '<script><!--',
+      'var beacon = "http://legacy.example.com/ping";',
+      '//--></script>',
+      '</body></html>',
+    ].join('\n'));
+    const { scripts } = scanHtml(file);
+    assert.equal(scripts.length, 1);
+    assert.equal(scripts[0].origin, 'inline');
+    assert.match(scripts[0].source, /legacy\.example\.com/);
+  });
+});
+
+test('scanHtml: a "<!--" inside a JS string does not blank the rest of the file', async () => {
+  // The old global comment strip treated this `<!--` as a comment opener and,
+  // finding no `-->`, blanked everything after it, losing the second script.
+  await withTempDir(dir => {
+    const file = path.join(dir, 'trap.html');
+    fs.writeFileSync(file, [
+      '<script>var marker = "<!--";</script>',
+      '<script>var found = "http://second.example.com/";</script>',
+    ].join('\n'));
+    const { scripts } = scanHtml(file);
+    assert.equal(scripts.length, 2, `expected both scripts, got ${scripts.length}`);
+    assert.match(scripts[1].source, /second\.example\.com/);
+  });
+});
+
+test('scanHtml: base64 data URI with an embedded newline is still decoded', async () => {
+  await withTempDir(dir => {
+    const file = path.join(dir, 'nl.html');
+    const payload = 'var u = "http://nl.example.com/";';
+    const b64 = Buffer.from(payload, 'utf-8').toString('base64');
+    // Split the base64 across a newline, as line-wrapped data URIs do.
+    const mid = Math.floor(b64.length / 2);
+    const wrapped = b64.slice(0, mid) + '\n' + b64.slice(mid);
+    fs.writeFileSync(file, `<script src="data:text/javascript;base64,${wrapped}"></script>`);
+    const { scripts } = scanHtml(file);
+    assert.equal(scripts.length, 1, 'newline in base64 should not drop the script');
+    assert.equal(scripts[0].origin, 'data-uri-base64');
+    assert.equal(scripts[0].source, payload);
+  });
+});
+
 test('scanHtml: unterminated openers stay linear', async () => {
   await withTempDir(dir => {
     for (const opener of ['<script ', '<script>', '<!--', '<a b="']) {

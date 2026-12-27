@@ -41,6 +41,7 @@ export interface ExpandedFile {
   path:        string;             // path the analyzer reads from
   originPath:  string;             // user-facing source (.html for extracted scripts, same as path for plain JS)
   originTag:   string | null;      // e.g. "data-uri-0", "script-3", or null for plain JS
+  lineOffset:  number;             // add to a finding's line to map it back to the origin HTML line
 }
 
 interface PageReferences {
@@ -48,32 +49,52 @@ interface PageReferences {
   references: HtmlReference[];
 }
 
-function expandHtmlInputs(files: string[]): { all: ExpandedFile[]; pages: PageReferences[]; tempDir: string | null } {
+export interface ExpandFailure { path: string; message: string }
+
+function expandHtmlInputs(files: string[]): {
+  all: ExpandedFile[]; pages: PageReferences[]; tempDir: string | null; failures: ExpandFailure[];
+} {
   const hasHtml = files.some(isHtmlPath);
   if (!hasHtml) return {
-    all: files.map(p => ({ path: p, originPath: p, originTag: null })),
+    all: files.map(p => ({ path: p, originPath: p, originTag: null, lineOffset: 0 })),
     pages: [],
     tempDir: null,
+    failures: [],
   };
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reaper-'));
   const all: ExpandedFile[] = [];
   const pages: PageReferences[] = [];
-  for (const f of files) {
+  const failures: ExpandFailure[] = [];
+  // Each HTML page gets its own temp subdirectory, keyed by input index, so two
+  // inputs with the same basename (a/index.html, b/index.html) can't clobber
+  // each other's extracted scripts.
+  for (let fi = 0; fi < files.length; fi++) {
+    const f = files[fi];
     if (!isHtmlPath(f)) {
-      all.push({ path: f, originPath: f, originTag: null });
+      all.push({ path: f, originPath: f, originTag: null, lineOffset: 0 });
       continue;
     }
-    const { scripts, references } = scanHtml(f);
-    if (references.length) pages.push({ originPath: f, references });
-    for (const s of scripts) {
-      const tag     = s.virtualPath.split('#').pop()!.replace(/\.js$/, '');
-      const outPath = path.join(tempDir, `${path.basename(f, path.extname(f))}.${tag}.js`);
-      fs.writeFileSync(outPath, s.source, 'utf-8');
-      all.push({ path: outPath, originPath: f, originTag: tag });
+    // One oversized/throwing page must not abort the whole batch (and leak the
+    // temp dir before the cleanup hook is registered).
+    try {
+      const { scripts, references } = scanHtml(f);
+      if (references.length) pages.push({ originPath: f, references });
+      if (scripts.length) {
+        const sub = path.join(tempDir, `page-${fi}`);
+        fs.mkdirSync(sub, { recursive: true });
+        for (const s of scripts) {
+          const tag     = s.virtualPath.split('#').pop()!.replace(/\.js$/, '');
+          const outPath = path.join(sub, `${path.basename(f, path.extname(f))}.${tag}.js`);
+          fs.writeFileSync(outPath, s.source, 'utf-8');
+          all.push({ path: outPath, originPath: f, originTag: tag, lineOffset: Math.max(0, s.line - 1) });
+        }
+      }
+    } catch (err: any) {
+      failures.push({ path: f, message: err.message });
     }
   }
-  return { all, pages, tempDir };
+  return { all, pages, tempDir, failures };
 }
 
 function displayPath(cwd: string, ef: ExpandedFile): string {
@@ -116,23 +137,36 @@ program
     if (opts.format === 'sarif' && modes.length) program.error('reaper: --format sarif is only available for the default scan');
     if (opts.format !== 'console' && opts.rewrite) program.error('reaper: --rewrite writes files; --format does not apply');
 
-    const matched = await glob(pattern, {
-      cwd,
-      absolute: true,
-      ignore: ['**/node_modules/**', '**/dist/**', '**/build/**', '**/*.d.ts'],
-    });
+    // An explicitly named existing file is used as-is: it is not a glob (so a
+    // literal `payload (1).js` works), and the ignore list does not apply (so a
+    // deliberately triaged `build/evil.js` or a path under node_modules is not
+    // silently dropped).
+    const explicit = path.resolve(cwd, pattern);
+    let matched: string[];
+    if (fs.existsSync(explicit) && fs.statSync(explicit).isFile()) {
+      matched = [explicit];
+    } else {
+      matched = await glob(pattern, {
+        cwd,
+        absolute: true,
+        ignore: ['**/node_modules/**', '**/dist/**', '**/build/**', '**/*.d.ts'],
+      });
+    }
 
     if (matched.length === 0) {
       console.error(`reaper: no files matched pattern '${pattern}'`);
       process.exit(1);
     }
 
-    const { all: files, pages, tempDir } = expandHtmlInputs(matched);
+    const { all: files, pages, tempDir, failures: expandFailures } = expandHtmlInputs(matched);
     if (tempDir) {
       // The temp dir holds decoded sample payloads. Every mode ends in
       // process.exit, so 'exit' is the one hook that always runs.
       process.on('exit', () => fs.rmSync(tempDir, { recursive: true, force: true }));
       for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => process.exit(130));
+    }
+    for (const fail of expandFailures) {
+      console.error(`  error — ${path.relative(cwd, fail.path)}: ${fail.message}`);
     }
     // A page that only loads remote scripts still has something to report.
     if (files.length === 0 && !(pages.length && (opts.iocs || opts.triage))) {
@@ -146,12 +180,23 @@ program
       fs.mkdirSync(outDir, { recursive: true });
 
       let detected = 0;
+      let failed = expandFailures.length;
+      // Output stems can collide once path separators are flattened (a2/f.js,
+      // a2/f.ts and a2__f.js all map to "a2__f"); keep names unique per source.
+      const usedStems = new Set<string>();
+      const uniqueStem = (stem: string): string => {
+        let candidate = stem;
+        for (let n = 1; usedStems.has(candidate); n++) candidate = `${stem}-${n}`;
+        usedStems.add(candidate);
+        return candidate;
+      };
       for (const ef of files) {
         let src: string;
         try {
           src = readSourceCapped(ef.path);
         } catch (err: any) {
           console.error(`  error — ${displayPath(cwd, ef)}: ${err.message}`);
+          failed++;
           continue;
         }
         const info = detectAndRewriteStringArray(src, ef.path);
@@ -166,15 +211,24 @@ program
           : rel;
         const noExt = baseRel.replace(/\.[jt]sx?$|\.html?$/i, '');
         const safe  = noExt.replace(/[\\/]/g, '__');
-        const stem  = ef.originTag ? `${safe}.${ef.originTag}` : safe;
+        const stem  = uniqueStem(ef.originTag ? `${safe}.${ef.originTag}` : safe);
 
         // Start from the string-array rewrite when it fired, else the raw
         // source; then run the generic constant-folder over the result
         // (unless --no-fold) so atob/fromCharCode/concat/arithmetic collapse too.
         const base = (info.detected && info.rewritten) ? info.rewritten : src;
-        const fold = opts.fold !== false ? foldConstants(base, ef.path) : { code: base, changes: 0 };
+        let fold: { code: string; changes: number };
+        try {
+          fold = opts.fold !== false ? foldConstants(base, ef.path) : { code: base, changes: 0 };
+        } catch (err: any) {
+          // A base that doesn't re-parse (e.g. the source never parsed) can't be
+          // folded; emit it verbatim and record the failure.
+          fold = { code: base, changes: 0 };
+          if (!info.error) console.error(`  error — ${displayPath(cwd, ef)}: ${err.message}`);
+        }
         const finalCode = fold.code;
         const recovered = (info.detected && info.rewritten) || fold.changes > 0;
+        if (info.error) failed++;
 
         if (recovered) {
           detected++;
@@ -195,13 +249,13 @@ program
         }
       }
       console.log(`\nRewrote ${detected}/${files.length} file(s) to ${path.relative(cwd, outDir)}/`);
-      process.exit(0);
+      process.exit(failed > 0 ? 1 : 0);
     }
 
     // ── Triage mode (--triage) ───────────────────────────────────────────────
     if (opts.triage) {
       const reports = [];
-      let failed = 0;
+      let failed = expandFailures.length;
       for (const ef of files) {
         try {
           const src = readSourceCapped(ef.path);
@@ -212,9 +266,14 @@ program
         }
       }
       for (const p of pages) {
-        const html = readSourceCapped(p.originPath);
-        reports.push(triageReferences(html, `${path.relative(cwd, p.originPath)}#external-refs`,
-          extractIocsFromReferences(p.references)));
+        try {
+          const html = readSourceCapped(p.originPath);
+          reports.push(triageReferences(html, `${path.relative(cwd, p.originPath)}#external-refs`,
+            extractIocsFromReferences(p.references)));
+        } catch (err: any) {
+          failed++;
+          console.error(`  error — ${path.relative(cwd, p.originPath)}: ${err.message}`);
+        }
       }
       const triageOpts = { defang: !!opts.defang };
       if (opts.format === 'json') {
@@ -235,7 +294,7 @@ program
     // ── IOC extraction mode (--iocs) ─────────────────────────────────────────
     if (opts.iocs) {
       const reports: IocReport[] = [];
-      let failed = 0;
+      let failed = expandFailures.length;
       for (const ef of files) {
         const file = ef.originPath + (ef.originTag ? `#${ef.originTag}` : '');
         let src: string;
@@ -249,6 +308,9 @@ program
         try {
           reports.push({ file, iocs: extractIocs(parseCode(src, ef.path)) });
         } catch (err: any) {
+          // A parse failure is still a failure for the exit code; the raw-text
+          // scan is a best-effort fallback, not a clean result.
+          failed++;
           reports.push({ file, iocs: extractIocsFromText(src), parseError: err.message });
         }
       }
@@ -284,8 +346,10 @@ program
       }
       emitReport(opts, JSON.stringify(reports, null, 2), () => printReachability(reports, cwd), 'Reachability report');
 
-      const hasDead = reports.some(r => r.deadFns.length > 0);
-      process.exit(hasDead || reports.length < files.length ? 1 : 0);
+      const hasDead  = reports.some(r => r.deadFns.length > 0);
+      const anyError = reports.some(r => r.error);
+      const missing  = reports.length < files.length || expandFailures.length > 0;
+      process.exit(hasDead || anyError || missing ? 1 : 0);
     }
 
     // ── Analysis mode (--analyze) ─────────────────────────────────────────────
@@ -301,7 +365,7 @@ program
       emitReport(opts, JSON.stringify(analyses, null, 2), () => printAnalysis(analyses, cwd), 'Analysis');
 
       const hasDeadCode = analyses.some(a => a.deadFunctions.length > 0);
-      process.exit(hasDeadCode || analyses.length < files.length ? 1 : 0);
+      process.exit(hasDeadCode || analyses.length < files.length || expandFailures.length > 0 ? 1 : 0);
     }
 
     // ── Standard scan mode ────────────────────────────────────────────────────
@@ -319,7 +383,15 @@ program
 
     for (const ef of files) {
       try {
-        findings.push(...analyzeFile(ef.path, options));
+        for (const f of analyzeFile(ef.path, options)) {
+          // Point findings at the origin page, not the deleted temp file, and
+          // shift the line from script-relative back to page-relative.
+          f.file = ef.originPath;
+          f.line += ef.lineOffset;
+          if (f.endLine !== undefined) f.endLine += ef.lineOffset;
+          if (ef.originTag) f.originTag = ef.originTag;
+          findings.push(f);
+        }
       } catch (err: any) {
         errors.push(`${displayPath(cwd, ef)}: ${err.message}`);
       }
@@ -335,8 +407,15 @@ program
       console.error(`  parse error — ${e}`);
     }
 
+    const sarifFailures = [
+      ...errors,
+      ...expandFailures.map(f => `${path.relative(cwd, f.path)}: ${f.message}`),
+    ];
+
     if (opts.format === 'json' || opts.format === 'sarif') {
-      const output = opts.format === 'sarif' ? formatSarif(result, cwd, packageVersion()) : formatJson(result);
+      const output = opts.format === 'sarif'
+        ? formatSarif(result, cwd, packageVersion(), sarifFailures)
+        : formatJson(result);
       if (opts.output) {
         fs.writeFileSync(opts.output, output, 'utf-8');
       } else {
@@ -350,7 +429,7 @@ program
       }
     }
 
-    process.exit(findings.length > 0 || errors.length > 0 ? 1 : 0);
+    process.exit(findings.length > 0 || sarifFailures.length > 0 ? 1 : 0);
   });
 
 // --format json prints JSON; console prints the human report and, with

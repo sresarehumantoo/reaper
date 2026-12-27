@@ -67,9 +67,14 @@ export function analyzeReachability(
   // Previously: detectPacker and buildCallGraph each called parseCode(source)
   // independently, doubling the parse cost on large files.
   let outerAst: File | null = null;
+  let outerParseError: string | null = null;
   try {
     outerAst = parseCode(source, filePath);
-  } catch { /* non-parseable outer shell is fine — leave outerAst null */ }
+  } catch (e: any) {
+    // A non-parseable outer shell is fine *if* an eval layer recovers code;
+    // remember the error in case nothing does.
+    outerParseError = `parse failed: ${e?.message ?? String(e)}`;
+  }
 
   // ── Step 1: detect packers statically ────────────────────────────────────
   let packers: PackerInfo[] = [];
@@ -203,7 +208,10 @@ export function analyzeReachability(
     evalLayers:   evalResult.layers.length,
     packers,
     missingRoots: [...missingRoots],
-    error:        evalResult.error,
+    // If the outer file never parsed and no eval layer recovered anything, the
+    // file was not actually analyzed — surface that as an error.
+    error:        evalResult.error ??
+      (!outerAst && layerAsts.size === 0 ? outerParseError : null),
   };
 }
 

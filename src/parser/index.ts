@@ -38,17 +38,25 @@ export function parseFile(filePath: string): File {
 }
 
 export function parseCode(code: string, filePath: string): File {
-  const isTS = /\.tsx?$/.test(filePath);
-  const isJSX = /\.[jt]sx$/.test(filePath);
+  // .ts/.tsx/.mts/.cts all take the TypeScript plugin; .mts/.cts previously
+  // fell through to Flow and failed on TS syntax.
+  const isTS = /\.[cm]?tsx?$/i.test(filePath);
+  // JSX for .js/.jsx (and .mjs/.cjs) and for .tsx. Plain .ts must NOT enable
+  // jsx: `<T>` is a type assertion there, not an element.
+  const isJsx = /\.[cm]?jsx?$/i.test(filePath) || /\.tsx$/i.test(filePath);
 
   return parse(code, {
-    sourceType: 'module',
+    // 'unambiguous' lets a plain script (no import/export) parse as a script,
+    // where `await`/`yield` are ordinary identifiers (`var await` is legal) and
+    // legacy `<!-- -->` HTML comments are tolerated, while real modules still
+    // parse as modules.
+    sourceType: 'unambiguous',
     strictMode: false,
     allowImportExportEverywhere: true,
     allowReturnOutsideFunction: true,
     plugins: [
       ...(isTS ? (['typescript'] as const) : (['flow'] as const)),
-      ...(isJSX ? (['jsx'] as const) : []),
+      ...(isJsx ? (['jsx'] as const) : []),
       'decorators-legacy',
       'exportDefaultFrom',
     ],

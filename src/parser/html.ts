@@ -46,7 +46,7 @@ export function extractScriptsFromHtml(filePath: string): ExtractedScript[] {
 }
 
 export function scanHtml(filePath: string): { scripts: ExtractedScript[]; references: HtmlReference[] } {
-  const html  = stripComments(readSourceCapped(filePath));
+  const html  = readSourceCapped(filePath);
   const lower = html.toLowerCase();
   const out: ExtractedScript[] = [];
   const references: HtmlReference[] = [];
@@ -60,6 +60,16 @@ export function scanHtml(filePath: string): { scripts: ExtractedScript[]; refere
 
   let i = 0;
   while ((i = html.indexOf('<', i)) !== -1) {
+    // HTML comments are only comments in markup, never inside a <script> body
+    // (handled below by reading to </script> verbatim). Skipping them here, in
+    // the main scan, keeps a `<!--` inside a JS string from blanking the rest
+    // of the file and keeps a legacy-commented script from being dropped.
+    if (html.startsWith('<!--', i)) {
+      const end = html.indexOf('-->', i + 4);
+      i = end === -1 ? html.length : end + 3;
+      continue;
+    }
+
     const tag = readTag(html, i);
     if (tag === 'unterminated') break;
     if (!tag) { i++; continue; }
@@ -98,7 +108,7 @@ export function scanHtml(filePath: string): { scripts: ExtractedScript[]; refere
 
     if (src) {
       // ── data:text/javascript;base64,... ────────────────────────────────
-      const b64Match = /^data:(?:text|application)\/(?:java|ecma)script[^,;]*;base64,(.*)$/i.exec(src);
+      const b64Match = /^data:(?:text|application)\/(?:java|ecma)script[^,;]*;base64,(.*)$/is.exec(src);
       if (b64Match) {
         try {
           const decoded = Buffer.from(b64Match[1], 'base64').toString('utf-8');
@@ -115,7 +125,7 @@ export function scanHtml(filePath: string): { scripts: ExtractedScript[]; refere
       }
 
       // ── data:text/javascript,...  (percent-encoded) ────────────────────
-      const rawMatch = /^data:(?:text|application)\/(?:java|ecma)script[^,]*,(.*)$/i.exec(src);
+      const rawMatch = /^data:(?:text|application)\/(?:java|ecma)script[^,]*,(.*)$/is.exec(src);
       if (rawMatch) {
         try {
           const decoded = decodeURIComponent(rawMatch[1]);
@@ -130,7 +140,7 @@ export function scanHtml(filePath: string): { scripts: ExtractedScript[]; refere
       }
 
       // ── javascript:... ─────────────────────────────────────────────────
-      const jsMatch = /^javascript:(.*)$/i.exec(src);
+      const jsMatch = /^javascript:(.*)$/is.exec(src);
       if (jsMatch) {
         out.push({
           virtualPath: `${filePath}#javascript-uri-${dataIdx++}.js`,
@@ -157,22 +167,6 @@ export function scanHtml(filePath: string): { scripts: ExtractedScript[]; refere
   }
 
   return { scripts: out, references };
-}
-
-// Blank HTML comments so a literal <script…> inside one doesn't fool the
-// scanner. Newlines are kept so downstream line numbers stay accurate. An
-// unclosed comment runs to EOF, as it does in a browser.
-function stripComments(raw: string): string {
-  let out = '';
-  let pos = 0;
-  let start: number;
-  while ((start = raw.indexOf('<!--', pos)) !== -1) {
-    const end = raw.indexOf('-->', start + 4);
-    const stop = end === -1 ? raw.length : end + 3;
-    out += raw.slice(pos, start) + raw.slice(start, stop).replace(/[^\n]+/g, m => ' '.repeat(m.length));
-    pos = stop;
-  }
-  return out + raw.slice(pos);
 }
 
 interface Tag { name: string; attrs: [string, string][]; end: number }

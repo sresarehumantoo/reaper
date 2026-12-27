@@ -29,7 +29,7 @@ const CONFIDENCE_TO_LEVEL: Record<Confidence, 'note' | 'warning' | 'error'> = {
   high:   'error',
 };
 
-export function formatSarif(result: ReaperResult, cwd: string, toolVersion = '0.1.0'): string {
+export function formatSarif(result: ReaperResult, cwd: string, toolVersion = '0.1.0', failures: string[] = []): string {
   const allTypes = new Set<FindingType>(result.findings.map(f => f.type));
 
   const rules = [...allTypes].sort().map(id => ({
@@ -61,8 +61,16 @@ export function formatSarif(result: ReaperResult, cwd: string, toolVersion = '0.
         results,
         invocations: [
           {
-            executionSuccessful: true,
+            // A file that failed to read or parse means the run is incomplete,
+            // so results must not be presented as a clean, exhaustive scan.
+            executionSuccessful: failures.length === 0,
             workingDirectory:    { uri: 'file://' + cwd + '/' },
+            ...(failures.length ? {
+              toolExecutionNotifications: failures.map(text => ({
+                level:   'error' as const,
+                message: { text },
+              })),
+            } : {}),
           },
         ],
       },
@@ -74,7 +82,8 @@ export function formatSarif(result: ReaperResult, cwd: string, toolVersion = '0.
 
 function buildResult(f: Finding, cwd: string) {
   // SARIF wants forward-slash URIs relative to the run's working directory
-  // (when present). Use POSIX separator regardless of host.
+  // (when present). Use POSIX separator regardless of host. For an
+  // HTML-extracted script f.file is the real page and f.line is the page line.
   const uri = relPosix(cwd, f.file);
 
   const region: Record<string, number> = {
@@ -93,14 +102,18 @@ function buildResult(f: Finding, cwd: string) {
           artifactLocation: { uri },
           region,
         },
+        ...(f.originTag ? {
+          logicalLocations: [{ name: f.originTag, fullyQualifiedName: `${uri}#${f.originTag}`, kind: 'module' }],
+        } : {}),
       },
     ],
-    properties: { confidence: f.confidence },
+    properties: { confidence: f.confidence, ...(f.originTag ? { originTag: f.originTag } : {}) },
   };
 }
 
 function relPosix(cwd: string, abs: string): string {
-  const rel = path.relative(cwd, abs);
-  // Normalise Windows-style backslashes — SARIF URIs are POSIX.
-  return rel.split(path.sep).join('/');
+  const rel = path.relative(cwd, abs).split(path.sep).join('/');
+  // Percent-encode each path segment so spaces and other URI-significant
+  // characters produce a valid URI reference (keeping '/' as the separator).
+  return rel.split('/').map(seg => seg === '..' ? seg : encodeURIComponent(seg)).join('/');
 }

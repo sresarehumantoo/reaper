@@ -75,3 +75,39 @@ test('sarif: empty findings → valid empty results array', () => {
   assert.deepEqual(doc.runs[0].results, []);
   assert.deepEqual(doc.runs[0].tool.driver.rules, []);
 });
+
+test('sarif: executionSuccessful is true with no failures', () => {
+  const doc = JSON.parse(formatSarif(makeResult(), '/repo'));
+  assert.equal(doc.runs[0].invocations[0].executionSuccessful, true);
+  assert.equal(doc.runs[0].invocations[0].toolExecutionNotifications, undefined);
+});
+
+test('sarif: a file that failed to parse makes executionSuccessful false', () => {
+  const doc = JSON.parse(formatSarif(makeResult(), '/repo', '0.1.0', ['bad.js: parse failed']));
+  assert.equal(doc.runs[0].invocations[0].executionSuccessful, false);
+  assert.equal(doc.runs[0].invocations[0].toolExecutionNotifications.length, 1);
+  assert.match(doc.runs[0].invocations[0].toolExecutionNotifications[0].message.text, /parse failed/);
+});
+
+test('sarif: file uri with spaces/parens is percent-encoded per segment', () => {
+  const result: ReaperResult = {
+    findings: [{ type: 'eval-usage', file: '/repo/a dir/payload (1).js', line: 1, column: 0, message: 'x', confidence: 'high' }],
+    filesScanned: 1, duration: 0,
+  };
+  const doc = JSON.parse(formatSarif(result, '/repo'));
+  const uri = doc.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri;
+  assert.equal(uri, 'a%20dir/payload%20(1).js');
+  assert.ok(!uri.includes(' '));
+});
+
+test('sarif: an HTML-extracted finding points at the page and records originTag', () => {
+  const result: ReaperResult = {
+    findings: [{ type: 'eval-usage', file: '/repo/page.html', line: 42, column: 3, message: 'x', confidence: 'high', originTag: 'script-0' }],
+    filesScanned: 1, duration: 0,
+  };
+  const doc = JSON.parse(formatSarif(result, '/repo'));
+  const loc = doc.runs[0].results[0].locations[0];
+  assert.equal(loc.physicalLocation.artifactLocation.uri, 'page.html');
+  assert.equal(loc.physicalLocation.region.startLine, 42);
+  assert.equal(loc.logicalLocations[0].fullyQualifiedName, 'page.html#script-0');
+});
