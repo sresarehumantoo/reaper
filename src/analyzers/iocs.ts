@@ -55,7 +55,9 @@ export interface Ioc {
 }
 
 // Non-global variants are used for membership tests; global ones for matchAll.
-const URL_RE        = /\bhttps?:\/\/[^\s"'<>`)]+/gi;
+// Scheme set is a bounded alternation; the host/path tail is a greedy negated
+// class (single linear pass, no overlap) terminated by whitespace or a quote.
+const URL_RE        = /\b(?:https?|wss?|ftps?):\/\/[^\s"'<>`)]+/gi;
 // Label repetition is bounded ({1,10}) so the engine can't match a huge run of
 // single-char labels and then backtrack it at every start position — the
 // unbounded `(?:label\.)+` form is O(n²) on inputs like `a.`×N (real domains
@@ -63,7 +65,12 @@ const URL_RE        = /\bhttps?:\/\/[^\s"'<>`)]+/gi;
 // anyway).
 const DOMAIN_RE     = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,10}(?:[a-z]{2,24})\b/gi;
 const IPV4_RE       = /\b(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)){3}\b/g;
-const IPV6_RE       = /\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}(?:::)?(?:[0-9a-fA-F]{1,4})?\b/g;
+// Real IPv6 structure: 8 hextets, or a single `::` zero-run compression, or an
+// embedded IPv4 tail. Every quantifier is bounded ({1,7} hextet groups, no
+// nested unbounded repetition) so it stays linear on a long hex/colon run. The
+// zero-width lookarounds keep a match from starting or ending mid-token. This
+// also rejects clock strings like `12:34:56` (no `::`, fewer than 8 groups).
+const IPV6_RE       = /(?<![0-9A-Fa-f:])(?:::(?:ffff(?::0{1,4})?:)?(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)|(?:[0-9A-Fa-f]{1,4}:){1,4}:(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}|:))(?![0-9A-Fa-f:])/g;
 const EVM_ADDR_RE   = /\b0x[0-9a-fA-F]{40}\b/g;
 // Every quantifier is bounded (RFC-realistic caps) so the engine can't scan an
 // unbounded run at each start position: the old unbounded local part

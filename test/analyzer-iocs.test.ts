@@ -152,3 +152,37 @@ test('iocs: raw-text fallback scans input that does not parse as JS', () => {
   assert.equal(url?.line, 1);
   assert.ok(i.some(x => x.type === 'suspicious-command' && x.line === 2));
 });
+
+test('iocs: compressed IPv6 (:: form) is extracted', () => {
+  const i = iocsFor("const h = '2001:db8::1';");
+  assert.ok(i.some(x => x.type === 'ipv6' && x.value === '2001:db8::1'),
+    `expected compressed IPv6, got: ${i.map(x => x.type + ':' + x.value).join(', ')}`);
+});
+
+test('iocs: fully-expanded IPv6 still extracted', () => {
+  const i = iocsFor("const h = '2001:0db8:0000:0000:0000:0000:0000:0001';");
+  assert.ok(i.some(x => x.type === 'ipv6'));
+});
+
+test('iocs: IPv6 with embedded IPv4 tail is extracted', () => {
+  const i = iocsFor("const h = '::ffff:192.0.2.1';");
+  assert.ok(i.some(x => x.type === 'ipv6' && x.value === '::ffff:192.0.2.1'),
+    `got: ${i.map(x => x.type + ':' + x.value).join(', ')}`);
+});
+
+test('iocs: wss:// and ftp:// URLs are extracted', () => {
+  const i = iocsFor("a('wss://example.com/socket'); b('ftp://example.com/drop/x');");
+  const urls = i.filter(x => x.type === 'url').map(x => x.value);
+  assert.ok(urls.includes('wss://example.com/socket'), `got: ${urls.join(', ')}`);
+  assert.ok(urls.includes('ftp://example.com/drop/x'), `got: ${urls.join(', ')}`);
+});
+
+test('iocs: a clock time is not an IPv6 address', () => {
+  for (const t of ['12:34:56', '23:59:59', '1:2:3']) {
+    assert.ok(!iocsFor(`const t = '${t}';`).some(x => x.type === 'ipv6'), `${t} must not be IPv6`);
+  }
+});
+
+test('iocs: a MAC address is not an IPv6 address', () => {
+  assert.ok(!iocsFor("const m = '00:11:22:33:44:55';").some(x => x.type === 'ipv6'));
+});
