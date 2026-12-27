@@ -121,7 +121,7 @@ export function forEachNamedFunction(ast: File, cb: (fn: NamedFn) => void): void
 
 /**
  * Defang a network indicator for safe inclusion in reports/tickets:
- * `http://evil.com/x` → `hxxp://evil[.]com/x`, `1.2.3.4` → `1[.]2[.]3[.]4`,
+ * `http://evil.com/x` → `hxxp[://]evil[.]com/x`, `1.2.3.4` → `1[.]2[.]3[.]4`,
  * `a@b.com` → `a[@]b[.]com`. Idempotent-ish for already-defanged input.
  */
 export function defang(s: string): string {

@@ -98,7 +98,7 @@ program
   .option('--no-fold',                'Skip the constant-folding pass during --rewrite')
   .option('-t, --triage',             'One-shot triage: deobfuscate → findings → IOCs → verdict, in one report')
   .option('-i, --iocs',               'Extract indicators (URLs, domains, IPs, EVM addresses, base64 blobs) and emit a report')
-  .option('--defang',                 'Defang network indicators in IOC output (hxxp://, evil[.]com)')
+  .option('--defang',                 'Defang network indicators in IOC output (hxxp[://], evil[.]com)')
   .option('--no-unused-imports',      'Skip unused import analysis')
   .option('--no-unused-vars',         'Skip unused variable/function analysis')
   .option('--no-unreachable',         'Skip unreachable code analysis')
