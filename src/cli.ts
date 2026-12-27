@@ -244,7 +244,7 @@ program
           continue;
         }
         try {
-          reports.push({ file, iocs: extractIocs(parseCode(src, ef.path), ef.path) });
+          reports.push({ file, iocs: extractIocs(parseCode(src, ef.path)) });
         } catch (err: any) {
           reports.push({ file, iocs: extractIocsFromText(src), parseError: err.message });
         }

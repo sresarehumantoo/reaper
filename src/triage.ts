@@ -90,7 +90,7 @@ export function triageSource(code: string, filePath: string, displayName: string
     const ast = parseCode(working, filePath);
     report.findings = [...analyzeObfuscation(ast, displayName), ...analyzeEncoded(ast, displayName)]
       .sort((a, b) => a.line - b.line);
-    report.iocs = extractIocs(ast, displayName);
+    report.iocs = extractIocs(ast);
   } catch (e: any) {
     report.error = `analysis of deobfuscated form failed: ${e?.message ?? String(e)}`;
     report.iocs = extractIocsFromText(working);

@@ -6,7 +6,7 @@ import { defang } from '../src/util';
 import { readExample } from './helpers';
 
 function iocsFor(src: string) {
-  return extractIocs(parseCode(src, 'inline.js'), 'inline.js');
+  return extractIocs(parseCode(src, 'inline.js'));
 }
 
 test('iocs: extracts a plain URL', () => {
@@ -45,7 +45,7 @@ test('iocs: denylist suppresses common analyst-host noise', () => {
 
 test('iocs: end-to-end against the deobfuscated EtherHiding loader', () => {
   const src = readExample('etherhiding/artifacts/stage1/payload.deobf.js');
-  const i = extractIocs(parseCode(src, 'payload.deobf.js'), 'payload.deobf.js');
+  const i = extractIocs(parseCode(src, 'payload.deobf.js'));
 
   const urls       = i.filter(x => x.type === 'url').map(x => x.value);
   const evmAddrs   = i.filter(x => x.type === 'evm-address').map(x => x.value);

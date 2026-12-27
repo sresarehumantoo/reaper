@@ -1,6 +1,5 @@
 import chalk from 'chalk';
 import path from 'path';
-import fs from 'fs';
 import { parseFile, readSourceCapped } from '../parser';
 import { inventoryFunctions } from '../analyzers/functions';
 import type { FunctionEntry } from '../analyzers/functions';

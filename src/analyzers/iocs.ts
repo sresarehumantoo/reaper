@@ -78,7 +78,6 @@ const AWS_KEY_RE    = /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A
 const JWT_RE        = /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 const PEM_RE        = /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g;
 const BTC_BECH32_RE = /\bbc1[a-z0-9]{25,87}\b/g;
-const BTC_LEGACY_RE = /\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b/g;
 const XMR_RE        = /\b[48][0-9AB][1-9A-HJ-NP-Za-km-z]{93}\b/g;
 const WIN_PATH_RE   = /\b[A-Za-z]:\\(?:[^\\\/:*?"<>|\r\n]+\\)*[^\\\/:*?"<>|\r\n]+/g;
 const REG_KEY_RE    = /\b(?:HKEY_(?:LOCAL_MACHINE|CURRENT_USER|CLASSES_ROOT|USERS|CURRENT_CONFIG)|HKLM|HKCU|HKCR|HKU)\\[^\r\n"']{3,}/g;
@@ -110,7 +109,7 @@ const MAX_DECODE_DEPTH = 2;
 // nested URL/key/config; anything larger is almost always padding or binary.
 const MAX_DECODE_BASE64_LEN = 1 << 20;
 
-export function extractIocs(ast: File, filePath: string): Ioc[] {
+export function extractIocs(ast: File): Ioc[] {
   const scanner = createScanner();
   traverse(ast, {
     StringLiteral(path) {
@@ -275,9 +274,6 @@ function createScanner() {
 // payload/config worth re-scanning, not raw binary).
 function tryDecodeBase64(blob: string): string | null {
   if (blob.length > MAX_DECODE_BASE64_LEN) return null;   // too big to decode+rescan safely
-  if (blob.length % 4 !== 0 && !blob.endsWith('=')) {
-    // tolerate unpadded — Buffer handles it, but skip obvious non-multiples
-  }
   let decoded: string;
   try {
     decoded = Buffer.from(blob, 'base64').toString('utf-8');
