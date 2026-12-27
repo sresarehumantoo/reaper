@@ -54,23 +54,33 @@ export function computeReachability(
 }
 
 /**
- * Auto-detect entry points: functions that appear in the call graph but are
- * never called BY any other function in the graph (i.e. no in-edges).
- * These are the natural roots of the call forest.
+ * Auto-detect entry points: the functions referenced by top-level executed
+ * code (module scope and IIFE bodies). These are the real roots — whatever
+ * runs at load. A function that is defined but never referenced from executed
+ * code is NOT a root; it is dead (see `findUncalledFns`).
  */
-export function detectEntryPoints(graph: CallGraph): string[] {
-  const calledByAnyone = new Set<string>();
-
-  for (const [, refs] of graph) {
-    for (const ref of refs) {
-      if (graph.has(ref)) calledByAnyone.add(ref);
-    }
-  }
-
+export function detectEntryPoints(graph: CallGraph, moduleRefs: Set<string>): string[] {
   const roots: string[] = [];
-  for (const fn of graph.keys()) {
-    if (!calledByAnyone.has(fn)) roots.push(fn);
+  for (const name of moduleRefs) {
+    if (graph.has(name)) roots.push(name);
+  }
+  return roots;
+}
+
+/**
+ * Functions that are defined but never referenced: not called by any function
+ * body and not referenced from top-level executed code. These are the natural
+ * dead-code candidates — the opposite of entry points.
+ */
+export function findUncalledFns(graph: CallGraph, moduleRefs: Set<string>): string[] {
+  const referenced = new Set<string>(moduleRefs);
+  for (const refs of graph.values()) {
+    for (const r of refs) referenced.add(r);
   }
 
-  return roots;
+  const uncalled: string[] = [];
+  for (const fn of graph.keys()) {
+    if (!referenced.has(fn)) uncalled.push(fn);
+  }
+  return uncalled;
 }
