@@ -85,7 +85,9 @@ function runPass(ast: t.File): number {
           return;
         }
         if (operator === '!') {
-          // Fold !<literal> and !![]/![] style truthiness.
+          // Fold !<literal> and !![]/![] style truthiness, but never when the
+          // operand hides a side effect: `![f()]` must keep the call to `f`.
+          if (!isSideEffectFree(argument)) return;
           const v = truthinessOf(argument);
           if (v !== undefined) { path.replaceWith(t.booleanLiteral(!v)); changes++; }
           return;
@@ -133,6 +135,10 @@ function runPass(ast: t.File): number {
 
 function foldCall(node: t.CallExpression): string | number | undefined {
   const callee = node.callee;
+
+  // Arguments are always evaluated at runtime, so folding a call away must not
+  // discard a side effect hiding in one of them (e.g. `atob("x", f())`).
+  if (!node.arguments.every(isSideEffectFree)) return undefined;
 
   // String.fromCharCode(...nums)
   if (t.isMemberExpression(callee) && !callee.computed &&
@@ -212,6 +218,25 @@ function literalValue(n: t.Node): string | number | boolean {
   if (t.isStringLiteral(n) || t.isNumericLiteral(n) || t.isBooleanLiteral(n)) return n.value;
   if (isNegatedNumber(n)) return -n.argument.value;
   return undefined as never;
+}
+
+// Conservative purity check: true only for expressions that provably evaluate
+// without observable side effects (no calls, assignments, or member reads that
+// could trigger a getter). Used to guard folds that would drop operands.
+function isSideEffectFree(n: t.Node | null | undefined): boolean {
+  if (!n) return true; // array hole or missing argument
+  if (t.isStringLiteral(n) || t.isNumericLiteral(n) || t.isBooleanLiteral(n) ||
+      t.isNullLiteral(n) || t.isBigIntLiteral(n) || t.isRegExpLiteral(n) ||
+      t.isIdentifier(n)) return true;
+  if (t.isUnaryExpression(n)) return n.operator !== 'delete' && isSideEffectFree(n.argument);
+  if (t.isBinaryExpression(n)) return isSideEffectFree(n.left) && isSideEffectFree(n.right);
+  if (t.isArrayExpression(n)) return n.elements.every(el => isSideEffectFree(el));
+  if (t.isObjectExpression(n)) {
+    return n.properties.every(p =>
+      t.isObjectProperty(p) && !p.computed && isSideEffectFree(p.value as t.Node));
+  }
+  if (t.isTemplateLiteral(n)) return n.expressions.every(e => isSideEffectFree(e as t.Node));
+  return false;
 }
 
 function numericArg(n: t.Node | undefined | null): number | undefined {
