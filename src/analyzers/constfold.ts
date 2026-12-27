@@ -176,9 +176,11 @@ function foldCall(node: t.CallExpression, scope: any): string | number | undefin
   // hasBinding also reports names merely used as globals, which is every call.
   if (scope.getBinding(fn)) return undefined;
 
-  // atob("base64") → decoded (latin1, matching browser atob semantics)
+  // atob("base64") → decoded (latin1, matching browser atob semantics).
+  // Only fold genuinely valid base64; browser atob throws otherwise, so a
+  // bogus Buffer decode would invent a constant that never existed.
   if (fn === 'atob' && t.isStringLiteral(a0)) {
-    try { return Buffer.from(a0.value, 'base64').toString('latin1'); } catch { return undefined; }
+    return decodeAtob(a0.value);
   }
   // btoa("text") → base64
   if (fn === 'btoa' && t.isStringLiteral(a0)) {
@@ -217,6 +219,18 @@ function foldCall(node: t.CallExpression, scope: any): string | number | undefin
     return Number.isNaN(v) ? undefined : v;
   }
   return undefined;
+}
+
+// Forgiving-base64 decode, matching what the browser's atob accepts. Returns
+// undefined for input atob would reject, so invalid base64 is left unfolded.
+function decodeAtob(input: string): string | undefined {
+  const data = input.replace(/[\t\n\f\r ]/g, '');
+  const pad = /=*$/.exec(data)![0].length;
+  if (pad > 2) return undefined;
+  const body = data.slice(0, data.length - pad);
+  if (body.length % 4 === 1) return undefined;
+  if (!/^[A-Za-z0-9+/]*$/.test(body)) return undefined;
+  try { return Buffer.from(body, 'base64').toString('latin1'); } catch { return undefined; }
 }
 
 // ── Literal helpers ───────────────────────────────────────────────────────
