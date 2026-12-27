@@ -170,13 +170,24 @@ if (OBSERVE_NETWORK && typeof globalThis.fetch === 'function') {
 const _setTimeout  = global.setTimeout;
 const _setInterval = global.setInterval;
 
+// Node, unlike the browser, throws on a string callback instead of eval'ing
+// it, so a naive passthrough crashes the sample. Route string timers through
+// the hooked eval: it logs the code and honors REAPER_BLOCK_EVAL.
 global.setTimeout = function reaperSetTimeout(fn, delay, ...rest) {
-  if (typeof fn === 'string') log('setTimeout-string', fn);
+  if (typeof fn === 'string') {
+    log('setTimeout-string', fn);
+    const code = fn;
+    return _setTimeout(() => global.eval(code), delay);
+  }
   return _setTimeout(fn, delay, ...rest);
 };
 
 global.setInterval = function reaperSetInterval(fn, delay, ...rest) {
-  if (typeof fn === 'string') log('setInterval-string', fn);
+  if (typeof fn === 'string') {
+    log('setInterval-string', fn);
+    const code = fn;
+    return _setInterval(() => global.eval(code), delay);
+  }
   return _setInterval(fn, delay, ...rest);
 };
 
@@ -208,28 +219,58 @@ function wrapNetworkModule(name, mod) {
       if (OBSERVE_NETWORK && (name === 'http' || name === 'https') &&
           (prop === 'request' || prop === 'get')) {
         return function reaperHttpStub(...args) {
-          const opts = typeof args[0] === 'string' ? { url: args[0] } : (args[0] || {});
-          log(`${name}.${String(prop)}`, summarizeArgs(args));
-          // Return a fake EventEmitter-like req object that emits a stub
-          // response on .end() so consumers don't hang.
+          const { Readable } = require('stream');
           const { EventEmitter } = require('events');
+
+          // Signature is (url | options)[, options][, callback]. Pull apart
+          // whatever the caller passed so we log the real host/path/method,
+          // not just the string "object".
+          let url = null, opts = {}, cb = null;
+          for (const a of args) {
+            if (typeof a === 'function') cb = a;
+            else if (typeof a === 'string') url = a;
+            else if (a instanceof URL) url = a.href;
+            else if (a && typeof a === 'object') opts = a;
+          }
+          log(`${name}.${String(prop)}`, {
+            url,
+            host:   opts.host || opts.hostname || null,
+            port:   opts.port || null,
+            path:   opts.path || null,
+            method: opts.method || 'GET',
+            headers: opts.headers || null,
+          });
+
+          // Fake request object. The response is a real Readable (so consumers
+          // can setEncoding() and stream it) emitted on .end() so nothing hangs.
           const req = new EventEmitter();
-          req.write = () => true;
-          req.end = function () {
-            setImmediate(() => {
-              const res = new EventEmitter();
-              res.statusCode = 200;
-              res.headers = { 'content-type': 'application/json' };
-              const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
-              if (cb) cb(res);
-              req.emit('response', res);
-              res.emit('data', Buffer.from('{"jsonrpc":"2.0","id":0,"result":"0x"}'));
-              res.emit('end');
-            });
-            return this;
+          let body = '';
+          req.write = function (chunk) {
+            if (chunk != null) body += String(chunk).slice(0, 400);
+            return true;
           };
           req.setHeader = () => {};
           req.destroy = () => {};
+          let fired = false;
+          req.end = function (chunk) {
+            if (chunk != null) body += String(chunk).slice(0, 400);
+            if (fired) return this;
+            fired = true;
+            setImmediate(() => {
+              if (body) log(`${name}.${String(prop)}.body`, body);
+              const res = new Readable({ read() {} });
+              res.statusCode = 200;
+              res.headers = { 'content-type': 'application/json' };
+              if (cb) cb(res);
+              req.emit('response', res);
+              res.push('{"jsonrpc":"2.0","id":0,"result":"0x"}');
+              res.push(null);
+            });
+            return this;
+          };
+          // http.get()/https.get() implicitly call req.end(); without doing the
+          // same here the response never fires and the consumer hangs.
+          if (prop === 'get') req.end();
           return req;
         };
       }

@@ -72,6 +72,9 @@ done
 [[ ! -f "$TARGET" ]] && { echo "Error: file not found: $TARGET"; exit 1; }
 
 TARGET_ABS="$(realpath "$TARGET")"
+case "$TARGET_ABS" in
+  *$'\n'*) echo "Error: target path contains a newline; refusing."; exit 1 ;;
+esac
 TARGET_EXT="${TARGET_ABS##*.}"
 TARGET_BASENAME="$(basename "$TARGET_ABS")"
 
@@ -96,13 +99,24 @@ if $STATIC; then
 
   if [[ -n "$OUTPUT_DIR" ]]; then
     mkdir -p "$OUTPUT_DIR"
+    # Resolve to absolute before the cd below, or a relative --output-dir is
+    # written relative to PROJECT_DIR and the report is lost when run from
+    # outside the repo.
+    OUTPUT_DIR="$(realpath "$OUTPUT_DIR")"
     REPORT_FILE="$OUTPUT_DIR/${TARGET_BASENAME%.js}.reaper.json"
     STATIC_ARGS+=("--output" "$REPORT_FILE")
     echo "  report → $REPORT_FILE"
   fi
 
   cd "$PROJECT_DIR"
-  npx tsx src/cli.ts "${STATIC_ARGS[@]}" || true
+  # The scan exits 1 when it has findings; that is expected, not a failure.
+  # Any other non-zero code (crash, bad path, missing tsx) is a real error.
+  SCAN_RC=0
+  npx tsx src/cli.ts "${STATIC_ARGS[@]}" || SCAN_RC=$?
+  if [[ $SCAN_RC -ne 0 && $SCAN_RC -ne 1 ]]; then
+    echo "  [ERROR] Static scan failed (exit $SCAN_RC)."
+    exit $SCAN_RC
+  fi
 fi
 
 # ── Dynamic Sandbox ───────────────────────────────────────────────────────────
@@ -157,6 +171,19 @@ if $DYNAMIC; then
     if $BLOCK_FS;        then RUNTIME_ENV+=(-e REAPER_BLOCK_FS=1);        echo "    mode    : block-fs (writes throw after logging)"; fi
     [ ${#RUNTIME_ENV[@]} -gt 0 ] && echo ""
 
+    # Copy the sample into a fresh temp dir under a fixed, safe inner name and
+    # bind-mount the fixed-name file. The caller controls the original
+    # filename; a colon in it breaks Docker's src:dst:opts mount parsing and
+    # other metacharacters are best kept out of the mount spec entirely.
+    SANDBOX_INPUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/reaper-sandbox.XXXXXX")"
+    SANDBOX_CONTAINER="reaper-sandbox-$$-$RANDOM"
+    cleanup() {
+      docker kill "$SANDBOX_CONTAINER" >/dev/null 2>&1 || true
+      rm -rf "$SANDBOX_INPUT_DIR"
+    }
+    trap cleanup EXIT
+    cp "$TARGET_ABS" "$SANDBOX_INPUT_DIR/target.js"
+
     # Hardened docker run flags. The clusters:
     #
     # Network / IPC isolation:
@@ -176,7 +203,9 @@ if $DYNAMIC; then
     # Filesystem hardening:
     #   --read-only              rootfs immutable
     #   --tmpfs /tmp …,noexec,nosuid,nodev,size=16m   only writable surface
-    #   -v target:ro             target script bind-mounted read-only
+    #   -v fixed-name:ro         sample copy bind-mounted read-only under a
+    #                            safe fixed name (caller's filename never
+    #                            reaches the mount spec)
     #
     # Privilege / kernel-surface hardening:
     #   --cap-drop ALL           no Linux capabilities
@@ -184,9 +213,18 @@ if $DYNAMIC; then
     #   --user 1001:1001         non-root inside container too
     #
     # Lifecycle:
+    #   --init                   run an init as PID 1 so it reaps and forwards
+    #                            signals; node as PID 1 ignores SIGTERM, which
+    #                            let a busy loop outlive the host timeout
+    #   --name                   fixed name so the cleanup trap can docker kill
+    #                            the container if the host CLI is force-killed
     #   --rm                     remove container after exit
-    #   timeout (host)           wall-clock kill; runner.js has an inner kill
+    #   timeout (host)           wall-clock kill; runner.js has an inner kill;
+    #                            the cleanup trap docker-kills the named
+    #                            container as a hard backstop
     timeout "$TIMEOUT" docker run \
+      --init \
+      --name "$SANDBOX_CONTAINER" \
       --rm \
       --network none \
       --ipc none \
@@ -206,7 +244,8 @@ if $DYNAMIC; then
       --user 1001:1001 \
       -e "SANDBOX_TIMEOUT=${SANDBOX_TIMEOUT_MS}" \
       "${RUNTIME_ENV[@]}" \
-      -v "${TARGET_ABS}:/sandbox/target.js:ro" \
+      -v "${SANDBOX_INPUT_DIR}/target.js:/sandbox/target.js:ro" \
+      -- \
       "$IMAGE_NAME:$IMAGE_TAG" \
       /sandbox/target.js 2>&1 || {
         EXIT=$?
