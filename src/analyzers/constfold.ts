@@ -107,7 +107,7 @@ function runPass(ast: t.File): number {
     // ── Calls: atob, fromCharCode, parseInt, join, decode/unescape ─────────
     CallExpression: {
       exit(path) {
-        const folded = foldCall(path.node);
+        const folded = foldCall(path.node, path.scope);
         if (folded !== undefined) {
           const node = toNode(folded);
           if (node) { path.replaceWith(node); changes++; }
@@ -133,17 +133,19 @@ function runPass(ast: t.File): number {
 
 // ── Call folding ────────────────────────────────────────────────────────────
 
-function foldCall(node: t.CallExpression): string | number | undefined {
+function foldCall(node: t.CallExpression, scope: any): string | number | undefined {
   const callee = node.callee;
 
   // Arguments are always evaluated at runtime, so folding a call away must not
   // discard a side effect hiding in one of them (e.g. `atob("x", f())`).
   if (!node.arguments.every(isSideEffectFree)) return undefined;
 
-  // String.fromCharCode(...nums)
+  // String.fromCharCode(...nums). Bail if `String` is locally shadowed — the
+  // real global's semantics would no longer apply.
   if (t.isMemberExpression(callee) && !callee.computed &&
       t.isIdentifier(callee.object, { name: 'String' }) &&
       t.isIdentifier(callee.property, { name: 'fromCharCode' })) {
+    if (scope.getBinding('String')) return undefined;
     const codes = node.arguments.map(numericArg);
     if (codes.every(c => c !== undefined) && codes.length > 0) {
       return String.fromCharCode(...(codes as number[]));
@@ -167,6 +169,12 @@ function foldCall(node: t.CallExpression): string | number | undefined {
   if (!t.isIdentifier(callee)) return undefined;
   const fn = callee.name;
   const a0 = node.arguments[0];
+
+  // Every builtin below is folded with the real global's semantics, so a
+  // locally bound `atob`/`parseInt`/… means the global is shadowed: bail.
+  // getBinding (not hasBinding) returns a binding only for a real declaration;
+  // hasBinding also reports names merely used as globals, which is every call.
+  if (scope.getBinding(fn)) return undefined;
 
   // atob("base64") → decoded (latin1, matching browser atob semantics)
   if (fn === 'atob' && t.isStringLiteral(a0)) {
