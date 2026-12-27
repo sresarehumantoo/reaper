@@ -9,15 +9,25 @@ import type { Finding } from '../types';
 
 type KnownValue = { known: true; value: unknown } | { known: false };
 
-function evaluate(node: t.Node): KnownValue {
+// Context threaded through a single expression evaluation.
+interface EvalCtx {
+  // When `undefined` is shadowed by a local binding, the bare identifier can no
+  // longer be treated as the undefined value.
+  undefinedShadowed: boolean;
+}
+
+function evaluate(node: t.Node, ctx: EvalCtx): KnownValue {
   if (t.isBooleanLiteral(node)) return { known: true, value: node.value };
   if (t.isNumericLiteral(node)) return { known: true, value: node.value };
   if (t.isStringLiteral(node))  return { known: true, value: node.value };
   if (t.isNullLiteral(node))    return { known: true, value: null };
-  if (t.isIdentifier(node) && node.name === 'undefined') return { known: true, value: undefined };
+  if (t.isIdentifier(node) && node.name === 'undefined') {
+    if (ctx.undefinedShadowed) return { known: false };
+    return { known: true, value: undefined };
+  }
 
   if (t.isUnaryExpression(node) && node.operator === '!') {
-    const arg = evaluate(node.argument);
+    const arg = evaluate(node.argument, ctx);
     if (arg.known) return { known: true, value: !arg.value };
   }
 
@@ -26,8 +36,8 @@ function evaluate(node: t.Node): KnownValue {
   }
 
   if (t.isBinaryExpression(node)) {
-    const l = evaluate(node.left);
-    const r = evaluate(node.right);
+    const l = evaluate(node.left, ctx);
+    const r = evaluate(node.right, ctx);
     if (!l.known || !r.known) return { known: false };
 
     const lv = l.value as any;
@@ -52,11 +62,28 @@ function evaluate(node: t.Node): KnownValue {
   }
 
   if (t.isLogicalExpression(node)) {
-    const l = evaluate(node.left);
-    if (node.operator === '&&' && l.known && !l.value) return { known: true, value: l.value };
-    if (node.operator === '||' && l.known && l.value)  return { known: true, value: l.value };
-    const r = evaluate(node.right);
-    if (l.known && r.known) return r;
+    const l = evaluate(node.left, ctx);
+
+    if (node.operator === '&&') {
+      if (l.known && !l.value) return { known: true, value: l.value };
+      const r = evaluate(node.right, ctx);
+      return l.known && r.known ? r : { known: false };
+    }
+
+    if (node.operator === '||') {
+      if (l.known && l.value) return { known: true, value: l.value };
+      const r = evaluate(node.right, ctx);
+      return l.known && r.known ? r : { known: false };
+    }
+
+    if (node.operator === '??') {
+      // Coalesces only null/undefined, unlike ||. Fall through to the right
+      // operand solely when the left is provably nullish.
+      if (!l.known) return { known: false };
+      if (l.value !== null && l.value !== undefined) return { known: true, value: l.value };
+      const r = evaluate(node.right, ctx);
+      return r.known ? r : { known: false };
+    }
   }
 
   return { known: false };
@@ -66,12 +93,16 @@ function evaluate(node: t.Node): KnownValue {
 // Analyzer
 // ---------------------------------------------------------------------------
 
+function ctxFor(path: { scope: { getBinding(name: string): unknown } }): EvalCtx {
+  return { undefinedShadowed: Boolean(path.scope.getBinding('undefined')) };
+}
+
 export function analyzeDeadBranches(ast: File, filePath: string): Finding[] {
   const findings: Finding[] = [];
 
   traverse(ast, {
     IfStatement(path) {
-      const result = evaluate(path.node.test);
+      const result = evaluate(path.node.test, ctxFor(path));
       if (!result.known) return;
 
       const isAlwaysTrue  = Boolean(result.value);
@@ -106,7 +137,7 @@ export function analyzeDeadBranches(ast: File, filePath: string): Finding[] {
     },
 
     ConditionalExpression(path) {
-      const result = evaluate(path.node.test);
+      const result = evaluate(path.node.test, ctxFor(path));
       if (!result.known) return;
 
       const dead = result.value ? path.node.alternate : path.node.consequent;
@@ -122,7 +153,7 @@ export function analyzeDeadBranches(ast: File, filePath: string): Finding[] {
     },
 
     WhileStatement(path) {
-      const result = evaluate(path.node.test);
+      const result = evaluate(path.node.test, ctxFor(path));
       if (!result.known) return;
       if (!result.value) {
         findings.push({

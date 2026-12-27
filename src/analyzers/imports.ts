@@ -1,9 +1,12 @@
-import { traverse } from '../util';
+import { traverse, collectTypeReferencedNames } from '../util';
 import type { File } from '@babel/types';
 import type { Finding } from '../types';
 
 export function analyzeUnusedImports(ast: File, filePath: string): Finding[] {
   const findings: Finding[] = [];
+  // Names used only in TS type positions have no value reference under
+  // @babel/traverse 8; without this they look like unused imports.
+  const typeUsed = collectTypeReferencedNames(ast);
 
   traverse(ast, {
     ImportDeclaration(path) {
@@ -19,6 +22,9 @@ export function analyzeUnusedImports(ast: File, filePath: string): Finding[] {
         if (name.startsWith('_')) continue;
         // Individual type specifiers: `import { type Foo }`
         if ('importKind' in specifier && (specifier as any).importKind === 'type') continue;
+
+        // Used only as a type (e.g. `import { T }; const v: T = x`)
+        if (typeUsed.has(name)) continue;
 
         const binding = path.scope.getBinding(name);
         if (binding && !binding.referenced) {

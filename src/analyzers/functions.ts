@@ -34,13 +34,26 @@ export function inventoryFunctions(ast: File, _source: string): FunctionEntry[] 
       ? (path.scope.getBinding(name) ?? path.parentPath?.scope.getBinding(name))
       : (path.scope.getBinding(name) ?? path.parentPath?.parentPath?.scope.getBinding(name));
 
+    // "Referenced" means referenced from *outside* the function's own body: a
+    // function that only calls itself is dead, not alive (recursion alone keeps
+    // nothing reachable). References inside [fnNode.start, fnNode.end) are self.
+    const fnStart = fnNode.start ?? -1;
+    const fnEnd = fnNode.end ?? -1;
+    const referenced = binding
+      ? binding.referencePaths.some((rp: { node: { start?: number | null; end?: number | null } }) => {
+          const s = rp.node.start ?? -1;
+          const e = rp.node.end ?? -1;
+          return !(s >= fnStart && e <= fnEnd);
+        })
+      : true;
+
     entries.push({
       name,
       line:       loc.start.line,
       endLine:    loc.end.line,
       lines:      loc.end.line - loc.start.line + 1,
       chars:      (fnNode.end ?? 0) - (fnNode.start ?? 0),
-      referenced: binding ? binding.referenced : true,
+      referenced,
       kind,
     });
   });
