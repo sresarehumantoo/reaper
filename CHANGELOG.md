@@ -17,6 +17,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - A benign string array plus an index helper is not treated as a decoder: detection now requires the self-rewriting array-function signature.
 
   The committed EtherHiding and PropellerAds `.deobf.js` artifacts are byte-identical (28/28 and 2355/2355 substitutions preserved); the oracle did not drift.
+- **Dead-code analyzers no longer drown real findings in false positives.** On a 34-file library sample the noise was overwhelming; the confirmed causes are now fixed:
+  - **Type-only usage.** @babel/traverse 8 creates no value reference for an identifier that appears only in a type position (`const v: T = x`, params, returns, class fields, generics, `typeof` queries), so imports and local bindings used only as types were reported unused. A new `collectTypeReferencedNames` walk (TSTypeReference / TSTypeQuery) marks those names used in both the unused-import and unused-variable analyzers.
+  - **Named function expressions.** The internal name of `x = function name(){}` is only in scope inside its own body; it was reported as an unused function. It is now skipped.
+  - **Hoisting and unreachable code.** Hoisted `function` declarations are reachable regardless of position and are no longer flagged after a `return`/`throw`. A `var` binding hoists too, so a bare `var` is not flagged and a `var` with an initializer flags only the initializer, at low confidence.
+  - **Nullish coalescing.** `??` was folded like `||`, so `if (false ?? true)` marked the wrong branch dead. It now uses nullish semantics, and a shadowed `undefined` is no longer treated as the constant.
+  - **Self-recursion.** A function that only calls itself is now reported dead in the inventory, matching the module's own definition of "referenced from outside its own body".
+  - **Dedupe by binding.** Unused-variable findings were keyed by line+name, collapsing two distinct bindings that share a line (`f(x)` and `g(x)`) into one. They are now keyed per binding.
+  - **Confidence calibration.** Unused parameters and catch bindings are emitted at low confidence (SARIF `note`), not high (`error`); ordinary unused `let`/`const`/`var` are unchanged.
 
 ## [0.4.1] - 2026-10-24
 
