@@ -270,3 +270,53 @@ test('iocs: short padded base64 blob is recorded and decoded', () => {
   assert.ok(i.some(x => x.type === 'base64' && x.value === b64), 'short blob recorded');
   assert.ok(i.some(x => x.type === 'url' && x.value === 'http://short.bad/pwn'), 'nested URL recovered');
 });
+
+test('iocs: benign false-positive corpus yields zero indicators', () => {
+  const corpus = [
+    '12:34:56', '23:59:59', '00:11:22:33:44:55',
+    'user.name', 'setup.sh', 'README.md', 'app.log', 'index.js',
+    'a3f8b2c1d4e5f6a7b8c9d0e1f2a3b4c5', '1285133f2f3d4bffd19ce5188f677353',
+    '0xffffffff', '0x00000000',
+  ];
+  const src = 'const corpus = [' + corpus.map(s => JSON.stringify(s)).join(', ') + '];';
+  const i = iocsFor(src);
+  assert.equal(i.length, 0, `expected no IOCs, got: ${i.map(x => x.type + ':' + x.value).join(', ')}`);
+});
+
+test('iocs: benign true-positive corpus is fully recovered', () => {
+  const token = '1234567890:' + 'A'.repeat(35);
+  const cases: Array<[string, string]> = [
+    ['domain',             'example.com'],
+    ['ipv6',               '2001:db8::1'],
+    ['url',                'wss://example.com/s'],
+    ['windows-path',       String.raw`\\srv\share\x`],
+    ['telegram-bot-token', token],
+    ['domain',             'drop.github.io'],
+    ['btc-address',        '1GeiCghwCEqjGS3hDZ1g1SM95h6FCMMzv7'],
+  ];
+  for (const [type, value] of cases) {
+    const src = type === 'telegram-bot-token'
+      ? `fetch('https://api.telegram.org/bot${value}/x')`
+      : `const v = ${JSON.stringify(value)};`;
+    const i = iocsFor(src);
+    assert.ok(i.some(x => x.type === type && x.value === value),
+      `expected ${type}=${value}, got: ${i.map(x => x.type + ':' + x.value).join(', ')}`);
+  }
+});
+
+// A quadratic regex on these ~1 MB inputs would take many seconds (the
+// DOMAIN_RE bite in CLAUDE.md was ~15 s); the 2 s budget is generous enough to
+// absorb parse overhead and a loaded CI box while still catching superlinearity.
+test('iocs: IPv6 scan stays near-linear on a long near-match run', () => {
+  const evil = '2001:db8:'.repeat(120000) + 'z';   // ~1 MB colon/hex run, never a full address
+  const start = Date.now();
+  iocsFor(`const s = ${JSON.stringify(evil)};`);
+  assert.ok(Date.now() - start < 2000, 'IPv6 scan must stay near-linear');
+});
+
+test('iocs: UNC scan stays near-linear on a long double-backslash run', () => {
+  const evil = String.raw`\\a\b`.repeat(160000);    // ~1 MB of \\-anchored near-matches
+  const start = Date.now();
+  iocsFor(`const s = ${JSON.stringify(evil)};`);
+  assert.ok(Date.now() - start < 2000, 'UNC scan must stay near-linear');
+});
