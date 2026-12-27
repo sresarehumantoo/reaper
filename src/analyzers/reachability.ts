@@ -11,7 +11,6 @@
  * Returns a ReachabilityReport describing which functions are dead,
  * which are alive, estimated code reduction, and any reconstructed strings.
  */
-import fs from 'fs';
 import { parseCode, readSourceCapped } from '../parser';
 import { buildCallGraph } from '../graph/callgraph';
 import { computeReachability, detectEntryPoints, findUncalledFns } from '../graph/reachability';
@@ -142,7 +141,7 @@ export function analyzeReachability(
   }
 
   // ── Step 5: BFS reachability ──────────────────────────────────────────────
-  const { reachable, dead, missingRoots } = computeReachability(mergedGraph, roots);
+  const { dead, missingRoots } = computeReachability(mergedGraph, roots);
 
   // ── Step 6: string folding inside dead function bodies ───────────────────
   // Fold over the static outer AST *and* every eval layer — a dead function in

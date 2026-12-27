@@ -1,4 +1,4 @@
-import { traverse } from '../util';
+import { traverse, shannonEntropy } from '../util';
 import * as t from '@babel/types';
 import type { File } from '@babel/types';
 import type { Finding } from '../types';
@@ -17,18 +17,6 @@ function isMemberCallee(node: t.CallExpression, obj: string, prop: string): bool
     t.isIdentifier(node.callee.object, { name: obj }) &&
     t.isIdentifier(node.callee.property, { name: prop })
   );
-}
-
-// Shannon entropy of a string — high entropy suggests encoded/encrypted content
-function entropy(s: string): number {
-  const freq = new Map<string, number>();
-  for (const c of s) freq.set(c, (freq.get(c) ?? 0) + 1);
-  let h = 0;
-  for (const count of freq.values()) {
-    const p = count / s.length;
-    h -= p * Math.log2(p);
-  }
-  return h;
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +161,7 @@ export function analyzeObfuscation(ast: File, filePath: string): Finding[] {
 
       // Long strings — packed/encoded payload indicator
       if (value.length > 500) {
-        const h = entropy(value);
+        const h = shannonEntropy(value);
         const label = h > 5.5 ? 'high-entropy (likely encrypted/encoded)' : 'long';
         findings.push({
           type: 'obfuscation-pattern',

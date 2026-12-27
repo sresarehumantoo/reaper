@@ -3,7 +3,6 @@ export type FindingType =
   | 'unused-import'
   | 'unused-variable'
   | 'unused-function'
-  | 'unused-export'
   // Phase 2 — malware-focused
   | 'dead-branch'
   | 'eval-usage'

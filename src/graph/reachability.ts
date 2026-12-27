@@ -5,7 +5,7 @@
  * to determine which functions are reachable.  Everything not reachable is
  * considered dead from the entry-point perspective.
  */
-import type { CallGraph, FnMeta } from './callgraph';
+import type { CallGraph } from './callgraph';
 
 export interface ReachabilityResult {
   reachable:    Set<string>;
