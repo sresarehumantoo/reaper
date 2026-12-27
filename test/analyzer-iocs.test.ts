@@ -221,3 +221,28 @@ test('iocs: UNC path is extracted as a windows-path', () => {
   assert.ok(i.some(x => x.type === 'windows-path' && x.value === unc),
     `got: ${i.filter(x => x.type === 'windows-path').map(x => x.value).join(', ')}`);
 });
+
+test('iocs: a round 0x number is not an EVM selector', () => {
+  for (const n of ['0xffffffff', '0x00000000', '0x0000000a', '0xaaaaaaaa']) {
+    assert.ok(!iocsFor(`const n = '${n}';`).some(x => x.type === 'evm-selector'), `${n} must not be a selector`);
+  }
+  // ...but a real, high-variety selector still is.
+  assert.ok(iocsFor("const n = '0x6d4ce63c';").some(x => x.type === 'evm-selector'));
+});
+
+test('iocs: a base58-ish non-address is not a BTC address', () => {
+  // PropellerAds placementKey: 32-char lowercase hex, base58 alphabet, right
+  // length band, but fails base58check.
+  const key = '1285133f2f3d4bffd19ce5188f677353';
+  assert.ok(!iocsFor(`const k = '${key}';`).some(x => x.type === 'btc-address'),
+    'placement key must not be a BTC address');
+});
+
+test('iocs: valid base58check BTC address is extracted', () => {
+  // Synthetic valid-format addresses (payloads are all-0xAB / all-0xCD, not
+  // real wallets) so the base58check passes without using a live indicator.
+  const p2pkh = '1GeiCghwCEqjGS3hDZ1g1SM95h6FCMMzv7';
+  const p2sh  = '3LTCzNmcaAZ2Xnq59EraN5gK3ccZ6NACS4';
+  assert.ok(iocsFor(`const a = '${p2pkh}';`).some(x => x.type === 'btc-address' && x.value === p2pkh));
+  assert.ok(iocsFor(`const a = '${p2sh}';`).some(x => x.type === 'btc-address' && x.value === p2sh));
+});

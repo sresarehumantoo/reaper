@@ -20,6 +20,7 @@
  * IOCs hidden behind a string-array decoder will not be visible here.
  */
 
+import { createHash } from 'crypto';
 import * as t from '@babel/types';
 import type { File } from '@babel/types';
 import { parse as parseDomain } from 'tldts';
@@ -242,10 +243,17 @@ function createScanner() {
     for (const m of value.matchAll(EVM_ADDR_RE)) add('evm-address', m[0], loc, context);
     for (const m of value.matchAll(BTC_BECH32_RE)) add('btc-address', m[0], loc, context);
     for (const m of value.matchAll(XMR_RE))        add('xmr-address', m[0], loc, context);
-    if (/^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(value)) add('btc-address', value, loc, context);
+    // Legacy base58 BTC: shape check is cheap, then require a valid base58check
+    // payload so a base58-ish non-address (e.g. a 32-char hex placement key)
+    // can't match.
+    if (/^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(value) && isBase58CheckAddress(value)) {
+      add('btc-address', value, loc, context);
+    }
 
     // ── EVM function selector: only when the string IS exactly the selector ─
-    if (/^0x[0-9a-fA-F]{8}$/.test(value)) add('evm-selector', value, loc, context);
+    // A keccak selector is high-variety hex; reject round numbers like
+    // 0xffffffff / 0x00000000 and zero-padded small integers.
+    if (isEvmSelector(value)) add('evm-selector', value, loc, context);
 
     // ── Secrets / credentials ──────────────────────────────────────────────
     for (const m of value.matchAll(TELEGRAM_RE))     add('telegram-bot-token', m[0], loc, context ?? 'exfil/c2');
@@ -338,6 +346,45 @@ function isAllowlistedHost(host: string): boolean {
     if (host === h || host.endsWith('.' + h)) return true;
   }
   return false;
+}
+
+// A keccak function selector is 4 random-looking bytes. Reject degenerate hex
+// (round numbers, zero-padded small integers) that happen to be 8 hex digits.
+function isEvmSelector(value: string): boolean {
+  const m = /^0x([0-9a-f]{8})$/i.exec(value);
+  if (!m) return false;
+  const hex = m[1].toLowerCase();
+  if (hex.startsWith('0000')) return false;         // zero-padded integer, not a selector
+  return new Set(hex).size >= 4;                     // selectors carry high digit variety
+}
+
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+// Validate a legacy base58check BTC address: decode base58, require a version
+// byte of 0x00 (P2PKH) or 0x05 (P2SH) over a 20-byte hash, and a matching
+// double-SHA256 checksum. The input is already shape-bounded (≤35 chars) by the
+// caller, so the O(len²) base58 decode is constant-bounded here.
+function isBase58CheckAddress(value: string): boolean {
+  const bytes: number[] = [0];
+  for (let i = 0; i < value.length; i++) {
+    const v = BASE58_ALPHABET.indexOf(value[i]);
+    if (v < 0) return false;
+    let carry = v;
+    for (let j = 0; j < bytes.length; j++) {
+      carry += bytes[j] * 58;
+      bytes[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) { bytes.push(carry & 0xff); carry >>= 8; }
+  }
+  for (let i = 0; i < value.length && value[i] === '1'; i++) bytes.push(0);
+  bytes.reverse();
+  if (bytes.length !== 25) return false;             // 1 version + 20 hash + 4 checksum
+  if (bytes[0] !== 0x00 && bytes[0] !== 0x05) return false;
+  const payload = Buffer.from(bytes.slice(0, 21));
+  const check = bytes.slice(21);
+  const hash = createHash('sha256').update(createHash('sha256').update(payload).digest()).digest();
+  return hash[0] === check[0] && hash[1] === check[1] && hash[2] === check[2] && hash[3] === check[3];
 }
 
 // Hint about WHERE this string is used — property name, call it's an argument
