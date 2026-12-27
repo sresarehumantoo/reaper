@@ -196,9 +196,18 @@ function foldCall(node: t.CallExpression, scope: any): string | number | undefin
       return impl(a0.value);
     } catch { return undefined; }
   }
-  // parseInt("ff", 16) / parseInt("0x1f")
+  // parseInt("ff", 16) / parseInt("0x1f"). Only fold when the radix is absent
+  // or a literal number in [2,36] (0 means "use default"); a variable radix or
+  // a string-literal radix like "16" cannot be evaluated statically.
   if (fn === 'parseInt' && t.isStringLiteral(a0)) {
-    const radix = numericArg(node.arguments[1]);
+    const radixArg = node.arguments[1];
+    let radix: number | undefined;
+    if (radixArg !== undefined) {
+      const rv = numericArg(radixArg);
+      if (rv === undefined) return undefined;
+      if (rv !== 0 && (!Number.isInteger(rv) || rv < 2 || rv > 36)) return undefined;
+      radix = rv;
+    }
     const v = parseInt(a0.value, radix);
     return Number.isNaN(v) ? undefined : v;
   }
