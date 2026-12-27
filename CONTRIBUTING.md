@@ -37,9 +37,9 @@ When you finish a change, run `make ci` locally. CI will run the same plus `npm 
 
 ## Code style
 
-- **No tests yet.** When that changes, this section will too.
+- **Tests.** `npm test` (or `make test`) runs the `node:test` suite over `test/*.test.ts` via tsx. Add or update tests alongside any behavior change and keep the suite green.
 - **No emojis in source or output.** Console output is monospace and emoji rendering varies.
-- **TypeScript strict mode.** `tsconfig.json` has `strict: true`. Prefer narrow types over `any`. The handful of `as any` casts in the codebase are all the same `@babel/traverse` ESM/CJS interop dance — don't add new ones.
+- **TypeScript strict mode.** `tsconfig.json` has `strict: true` (plus `noUnusedLocals`/`noUnusedParameters`). Prefer narrow types over `any`. The `any` that remains is mostly Babel-shaped: the `@babel/traverse` ESM/CJS interop in `util.ts`, NodePath parameters typed `any`, and AST-node value coercion in the folding passes. Don't add new ones gratuitously.
 - **Comments explain *why*, not *what*.** Code that needs a comment to be understood usually wants refactoring instead. Exceptions: subtle invariants, security boundaries, the `vm`-is-not-a-sandbox kind of caveat.
 - **No new dependencies without discussion.** This is a security-adjacent tool; the dependency surface is small on purpose. Open an issue first.
 
