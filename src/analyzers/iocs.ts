@@ -80,6 +80,15 @@ const EVM_ADDR_RE   = /\b0x[0-9a-fA-F]{40}\b/g;
 // the required `\.` + TLD. Dot-separated labels + fixed maxima keep it linear.
 const EMAIL_RE      = /\b[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){0,10}\.[a-z]{2,24}\b/gi;
 const BASE64_RE     = /\b[A-Za-z0-9+/]{80,}={0,2}/g;
+// Shorter base64 outside a decode call, but only when it carries real base64
+// structure: explicit `=` padding on a length-24+ body. Padding never appears
+// in hex/identifier tokens, so this avoids flooding on random strings. Body is
+// bounded ({24,79}), so it stays linear and does not overlap BASE64_RE's 80+.
+const SHORT_BASE64_RE = /\b[A-Za-z0-9+/]{24,79}={1,2}/g;
+// PowerShell `-enc <b64>` payload. The encoded command is UTF-16LE, so the
+// generic utf-8 decode yields garbage; capture the blob to decode it as UTF-16.
+// The blob length is bounded so the scan stays linear.
+const ENC_B64_RE    = /-e(?:nc(?:odedcommand)?)?\s{1,4}([A-Za-z0-9+/]{16,200000}={0,2})/gi;
 const TELEGRAM_RE   = /\b\d{8,10}:[A-Za-z0-9_-]{35}\b/g;
 // Same token embedded in a Bot API URL path (`/bot<id>:<secret>/sendMessage`),
 // where the leading `bot` defeats the `\b` before the digits. Capture group 1
@@ -107,6 +116,8 @@ const COMMAND_SIGNATURES = [
   /certutil\s+(?:-urlcache|-decode)/i, /bitsadmin\s+\/transfer/i,
   /reg\s+add\b/i, /schtasks\s+\/create/i, /\brundll32\b/i, /\bmshta\b/i,
   /wscript\.shell/i, /-WindowStyle\s+Hidden/i, /-nop\b/i,
+  // iex(irm ...) / iex (iwr ...) download cradle. Bounded whitespace.
+  /\biex\s{0,4}\(\s{0,4}(?:irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|new-object)\b/i,
 ];
 
 // Common analyst-host noise (browsers, public-good infra) we treat as
@@ -279,9 +290,34 @@ function createScanner() {
       add('suspicious-command', value.length > 200 ? value.slice(0, 199) + '…' : value, loc, context ?? 'loader');
     }
 
+    // ── PowerShell -enc payloads decode as UTF-16LE, not utf-8 ──────────────
+    if (depth < MAX_DECODE_DEPTH) {
+      for (const m of value.matchAll(ENC_B64_RE)) {
+        const decoded = tryDecodeBase64Utf16(m[1]);
+        if (decoded) {
+          const chain = context ? `${context}>enc-utf16` : 'via:enc-utf16';
+          scanString(decoded, loc, chain, depth + 1);
+        }
+      }
+    }
+
     // ── Base64 blobs → record, and decode-and-recurse one layer deeper ─────
     for (const m of value.matchAll(BASE64_RE)) {
       const blob = m[0];
+      add('base64', blob, loc, context ? `${context} length=${blob.length}` : `length=${blob.length}`);
+      if (depth < MAX_DECODE_DEPTH) {
+        const decoded = tryDecodeBase64(blob);
+        if (decoded) {
+          const chain = context ? `${context}>base64` : 'via:base64';
+          scanString(decoded, loc, chain, depth + 1);
+        }
+      }
+    }
+
+    // ── Shorter padded base64 blobs (structure required, so no flooding) ───
+    for (const m of value.matchAll(SHORT_BASE64_RE)) {
+      const blob = m[0];
+      if (blob.length % 4 !== 0) continue;        // real base64 with padding is a multiple of 4
       add('base64', blob, loc, context ? `${context} length=${blob.length}` : `length=${blob.length}`);
       if (depth < MAX_DECODE_DEPTH) {
         const decoded = tryDecodeBase64(blob);
@@ -346,6 +382,24 @@ function isAllowlistedHost(host: string): boolean {
     if (host === h || host.endsWith('.' + h)) return true;
   }
   return false;
+}
+
+// Decode a base64 blob as UTF-16LE (the PowerShell `-enc` encoding) if it
+// yields mostly-printable text. Separate from tryDecodeBase64 so the utf-8 path
+// is unchanged.
+function tryDecodeBase64Utf16(blob: string): string | null {
+  if (blob.length > MAX_DECODE_BASE64_LEN) return null;
+  let decoded: string;
+  try {
+    decoded = Buffer.from(blob, 'base64').toString('utf16le');
+  } catch { return null; }
+  if (decoded.length < 2) return null;
+  let printable = 0;
+  for (let i = 0; i < decoded.length; i++) {
+    const c = decoded.charCodeAt(i);
+    if ((c >= 32 && c < 127) || c === 9 || c === 10 || c === 13) printable++;
+  }
+  return printable / decoded.length > 0.85 ? decoded : null;
 }
 
 // A keccak function selector is 4 random-looking bytes. Reject degenerate hex
