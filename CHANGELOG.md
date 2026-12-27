@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **String-array rewriter is now scope-aware and correct on several classes of input it used to mangle.** Matching of decoders, wrappers and aliases keys on Babel bindings (binding identity) instead of names, so a same-named identifier in an unrelated scope is no longer mistaken for scaffolding: `function B(e){return e(2)}` is no longer deleted because `e` is a decoder alias elsewhere, and `var w = document.title` keeps its declaration even when a wrapper is also named `w`. Specifically:
+  - Direct calls to the root decoder are substituted (obfuscator.io `stringArrayWrappersCount: 0` emits only direct calls); previously the array and decoder were stripped while the calls were left dangling, losing every string and reporting `0/0 substitutions`.
+  - Scaffolding (array fn, decoder, rotator IIFE, wrappers) is stripped only when nothing still references it, so an unresolved call keeps its decoder alive instead of leaving broken references.
+  - A reassigned index binding (`var i = 0; i = 3; dec(i)`) is no longer treated as a constant and mis-decoded as index 0; inlining requires a constant binding.
+  - All array/decoder pairs are detected and booted, so mixed `none`+`base64` output (one array, two decoders) and multi-pair files recover every string, not just the first pair's.
+  - Wrappers with a leading local `const` (object or alias) before the single `return` are recognized.
+  - A benign string array plus an index helper is not treated as a decoder: detection now requires the self-rewriting array-function signature.
+
+  The committed EtherHiding and PropellerAds `.deobf.js` artifacts are byte-identical (28/28 and 2355/2355 substitutions preserved); the oracle did not drift.
+
 ## [0.4.1] - 2026-10-24
 
 ### Security
