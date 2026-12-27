@@ -119,6 +119,22 @@ const COMMAND_SIGNATURES = [
   /\biex\s{0,4}\(\s{0,4}(?:irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|new-object)\b/i,
 ];
 
+// A command signature alone is noisy: help text, READMEs and prose mention
+// `curl -...`, `reg add` and `IEX`. Treat a match as an IOC only when there is
+// a corroborating interpreter/encoding context, OR the string is used through
+// an execution sink (or was recovered from a decode). STRONG_COMMAND_SIGNATURE
+// is a direct interpreter/LOLBin invocation or an encoded command line, which
+// does not occur incidentally in benign documentation.
+const STRONG_COMMAND_SIGNATURE =
+  /\b(?:powershell(?:\.exe)?|pwsh|cmd\.exe|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|schtasks)\b|-enc(?:odedcommand)?\b|FromBase64String/i;
+
+function isExecContext(context: string | undefined): boolean {
+  if (!context) return false;
+  if (context.includes('base64')) return true;   // recovered from a decode chain
+  if (/^arg-of:(?:eval|Function|exec|execSync|execFile|spawn|spawnSync|system|popen|run|shellExecute|write|writeText)$/i.test(context)) return true;
+  return /^(?:prop|init):.*(?:cmd|command|script|payload|shell|exec|powershell|psh)/i.test(context);
+}
+
 // Common analyst-host noise (browsers, public-good infra) we treat as
 // registrable domains to suppress. Matched against tldts' registrable domain.
 const DOMAIN_DENYLIST = new Set([
@@ -285,8 +301,14 @@ function createScanner() {
     for (const m of value.matchAll(EMAIL_RE)) add('email', m[0].toLowerCase(), loc, context);
 
     // ── Suspicious command lines ───────────────────────────────────────────
-    if (value.length <= 4096 && COMMAND_SIGNATURES.some(re => re.test(value))) {
-      add('suspicious-command', value.length > 200 ? value.slice(0, 199) + '…' : value, loc, context ?? 'loader');
+    // Fire only with corroboration: a direct interpreter/encoded invocation, a
+    // chain of two-plus distinct LOLBin tokens (not prose), or an execution/
+    // decode usage context. A lone `curl -` or `reg add` in help text does not.
+    if (value.length <= 4096) {
+      const sigHits = COMMAND_SIGNATURES.reduce((n, re) => n + (re.test(value) ? 1 : 0), 0);
+      if (sigHits > 0 && (STRONG_COMMAND_SIGNATURE.test(value) || sigHits >= 2 || isExecContext(context))) {
+        add('suspicious-command', value.length > 200 ? value.slice(0, 199) + '…' : value, loc, context ?? 'loader');
+      }
     }
 
     // ── PowerShell -enc payloads decode as UTF-16LE, not utf-8 ──────────────
